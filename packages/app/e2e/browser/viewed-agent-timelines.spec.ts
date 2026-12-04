@@ -28,6 +28,14 @@ interface ViewedTimelineScenario {
   cleanup(): Promise<void>;
 }
 
+/**
+ * A wide layout pins the latest prompt above the transcript, so a committed message's text can
+ * appear twice on screen. Commit assertions read the message bubble itself.
+ */
+function expectMessageText(page: Page, text: string) {
+  return expect(page.locator('[data-message-text="true"]', { hasText: text })).toBeVisible();
+}
+
 async function seedViewedTimelineScenario(
   options: { firstAgentModel?: string } = {},
 ): Promise<ViewedTimelineScenario> {
@@ -454,16 +462,16 @@ test.describe("Viewed agent timelines", () => {
       });
       await subscriptions.waitForSubscribedAgents([scenario.firstAgentId], { match: "includes" });
       await commitMessage(scenario, scenario.firstAgentId, "FIRST_CHAT_AFTER_REPLACEMENT");
-      await expect(page.getByText("FIRST_CHAT_AFTER_REPLACEMENT", { exact: true })).toBeVisible();
+      await expectMessageText(page, "FIRST_CHAT_AFTER_REPLACEMENT");
       await commitMessage(scenario, scenario.secondAgentId, "SECOND_CHAT_WHILE_HIDDEN");
       await selectAgent(page, "Second viewed chat");
       await expectReconnectingToastGone(page, { timeout: 3_000 });
-      await expect(page.getByText("SECOND_CHAT_WHILE_HIDDEN", { exact: true })).toBeVisible();
+      await expectMessageText(page, "SECOND_CHAT_WHILE_HIDDEN");
       await subscriptions.waitForSubscribedAgents([scenario.firstAgentId, scenario.secondAgentId], {
         match: "includes",
       });
       await commitMessage(scenario, scenario.secondAgentId, "SECOND_CHAT_AFTER_REPLACEMENT");
-      await expect(page.getByText("SECOND_CHAT_AFTER_REPLACEMENT", { exact: true })).toBeVisible();
+      await expectMessageText(page, "SECOND_CHAT_AFTER_REPLACEMENT");
       await page.screenshot({ path: testInfo.outputPath("both-chats-synchronized.png") });
     } finally {
       try {

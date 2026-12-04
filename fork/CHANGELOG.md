@@ -51,7 +51,11 @@ second projection: `list` parks `discoverPackageScripts` results on the runtime
 store, the projection merges them under paseo.json entries and tags payloads
 with `packageJson`, and `spawnWorkspaceScript` resolves a
 `package.json:<path>:<name>` id to the package manager's run command in that
-directory. `server_info.features.packageJsonScripts` is still advertised. In
+directory. The dispatch itself had been reverted to a raw `input` write, so no
+OSC 633 exit code ever arrived and a finished script runtime stayed `running`;
+`resolveWorkspaceScript` once more sends a `command` dispatch carrying
+`completion: !isServiceScript(config)` and the executable, args and cwd.
+`server_info.features.packageJsonScripts` is still advertised. In
 the app the same gate keeps discovery lazy: the scripts menu and the header
 scripts button pass `menuOpen` to `useWorkspaceScriptsMenuPages`, so
 `listWorkspaceScripts` runs only while a menu is open.
@@ -82,9 +86,15 @@ as `_meta.jcode.skill`.
 input variant; the `session.pending_work` event schema. Usage: the daemon's
 `features.usageReportsStreaming` flag and the client's `response.reports`
 fallback, without which a client on this daemon validated no streamed reports
-and listed none. App tests: `test-stubs/lucide-react-native.ts` carries upstream's
-icon list plus the fork's five, because a stub missing `Laptop` failed every suite
-that renders a host badge.
+and listed none. `server_info.features` also lost four fork-only advertisements,
+so the app hid the features they gate: `forgeSearchChecks` (the project PR list
+rendered no check pills), `companionStreamPortV1`, and
+`providerConfigRename`/`providerConfigReplace`. `durableAgentQueueV1` is
+deliberately not restored — upstream's durable queue replaced the fork's, so
+advertising it would claim a lane that no longer exists. App tests:
+`test-stubs/lucide-react-native.ts` carries upstream's icon list plus the fork's
+five, because a stub missing `Laptop` failed every suite that renders a host
+badge.
 
 **Adopted upstream where the fork's own tests encoded the older behaviour.**
 Provider schemas are upstream's `.strip()` everywhere; the fork's `.strict()`
@@ -119,6 +129,17 @@ viewer's copy action now reports `workspace.fileActions.pathCopiedLabel`
 ("Path"), the key the adopted catalog carries, so its e2e expectations read
 "Copied Path". The artifact feed's offline state uses `defaultValue` instead of
 `||`, which never fired because a missing key renders as the key.
+
+**Repaired three e2e assumptions that only held on one machine state.** The
+workspace header check now tolerates the project-name-to-branch-pair swap with
+`expect(...).toPass()` instead of reading the subtitle once; the viewed-timeline
+spec scopes its text assertions to `[data-message-text="true"]` so a matching
+string in a tool payload cannot satisfy them; and the model-search spec seeded
+its profile with `modelId`, a field the profile schema does not have, which made
+the row modeless and left the model alone instead of applying `studio-fast`.
+With the model named, that profile also matches the model-label query and ranks
+above the results, so the arrow step steps down to the first model row instead
+of assuming the two model matches are the only rows.
 
 Carries kept through the merge: the ACP prompt lane with shared/vendor turns,
 steering and detach; companion stream, artifacts, pins and Q&A; provider

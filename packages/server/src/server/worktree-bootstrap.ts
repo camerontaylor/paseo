@@ -1,6 +1,6 @@
 import type { Logger } from "pino";
 import type { TerminalManager } from "../terminal/terminal-manager.js";
-import type { TerminalSession } from "../terminal/terminal.js";
+import type { ClientMessage, TerminalSession } from "../terminal/terminal.js";
 import {
   getScriptConfigs,
   getWorktreeTerminalSpecs,
@@ -529,6 +529,19 @@ async function resolveWorkspaceScript(params: {
   if (!config) {
     throw new Error(`Script '${scriptName}' is not configured in paseo.json`);
   }
+  // Send the command rather than raw input: `completion` makes the shell report the exit code
+  // through OSC 633, which is what turns a finished script into a stopped runtime, and a package
+  // script has to run in its own package directory with its own executable (`npm.cmd` on Windows).
+  const dispatch: Extract<ClientMessage, { type: "command" }> = {
+    type: "command",
+    command: config.command,
+    completion: !isServiceScript(config),
+  };
+  if (packageScript) {
+    dispatch.command = packageScript.executable;
+    dispatch.args = ["run", packageScript.packageJson.script];
+    dispatch.cwd = packageScript.cwd;
+  }
   return {
     configResult,
     scriptConfigs,
@@ -536,6 +549,7 @@ async function resolveWorkspaceScript(params: {
     packageJson: packageScript?.packageJson,
     terminalName: packageScript ? packageScriptLabel(packageScript) : scriptName,
     scriptCwd: packageScript?.cwd ?? repoRoot,
+    dispatch,
   };
 }
 
@@ -555,7 +569,7 @@ export async function spawnWorkspaceScript(
     logger,
     onLifecycleChanged,
   } = options;
-  const { configResult, scriptConfigs, config, packageJson, terminalName, scriptCwd } =
+  const { configResult, scriptConfigs, config, packageJson, terminalName, scriptCwd, dispatch } =
     await resolveWorkspaceScript({ repoRoot, workspaceId, scriptName, runtimeStore, logger });
 
   const serviceScript = isServiceScript(config);
@@ -664,7 +678,7 @@ export async function spawnWorkspaceScript(
     if (!reusableTerminal) {
       await waitForTerminalBootstrapReadiness(terminal);
     }
-    terminal.send({ type: "input", data: `${config.command}\r` });
+    terminal.send(dispatch);
 
     logger?.info(
       {
