@@ -1,4 +1,5 @@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { safeParseSkippingUnknownVariants } from "@getpaseo/protocol/validation/unknown-variants";
 import { z } from "zod";
 
 export const PROVIDER_PROTOCOL_VERSION = 1 as const;
@@ -13,6 +14,7 @@ export const PROVIDER_CAPABILITIES = [
   "session.detach",
   "session.archive",
   "session.configure",
+  "session.launch_wrap",
   "session.list",
   "session.metrics",
   "session.persistence",
@@ -25,10 +27,25 @@ export const PROVIDER_CAPABILITIES = [
   "session.unarchive",
   "permission",
   "permission.tool_policy",
+  "request.cancel",
   "timeline.plugin",
 ] as const;
 
 export type ProviderCapability = (typeof PROVIDER_CAPABILITIES)[number];
+
+export const ProviderCatalogRefreshModeSchema = z.enum(["background", "on_demand"]);
+
+export type ProviderCatalogRefreshMode = z.infer<typeof ProviderCatalogRefreshModeSchema>;
+
+export const ProviderClientInfoSchema = z
+  .object({
+    name: z.string().min(1),
+    title: z.string().min(1).optional(),
+    version: z.string().min(1),
+  })
+  .strip();
+
+export type ProviderClientInfo = z.infer<typeof ProviderClientInfoSchema>;
 
 export interface ProviderRegistration {
   /** False rejects nonempty system instructions. Omission preserves the existing provider contract. */
@@ -41,6 +58,18 @@ export interface ProviderRegistration {
   restoresSessionConfig?: boolean;
   /** Activate only while agents.providers contains this provider ID, independently of enabled. */
   requiresConfiguration?: boolean;
+  /**
+   * How Paseo refreshes this provider's model/mode catalog:
+   * - `"background"`: refreshes passively on open and on the background timer (default for direct providers).
+   * - `"on_demand"`: discovers once when uncached or when the binary changes, caches on disk across restarts, and skips the background timer (default for ACP providers).
+   */
+  catalogRefresh?: ProviderCatalogRefreshMode;
+  /**
+   * Sessions can run behind an `agent.open.before` wrap: the connection offers `session.launch_wrap`
+   * and spawns each session as `[...config.wrap, command, ...args]`. Paseo publishes it on the
+   * provider snapshot before the first connection.
+   */
+  launchWrap?: boolean;
   /** Equal keys share discovery within this provider. Include effective configuration and execution environment. */
   getCatalogCacheKey?(options: ProviderCatalogOptions): Promise<string | undefined>;
   /** Default executable and arguments; the daemon resolves overrides before status/connect. */
@@ -172,6 +201,7 @@ export type ProviderStatus = z.infer<typeof ProviderStatusSchema>;
 
 export interface ProviderConnectRequest {
   launch?: ProviderLaunch;
+  clientInfo?: ProviderClientInfo;
   versions: readonly number[];
   capabilities: readonly string[];
 }
@@ -223,6 +253,8 @@ export interface ProviderSessionConfig {
   providerOptions?: Readonly<Record<string, unknown>>;
   title?: string;
   persist: boolean;
+  /** Spawn the session as `[...wrap, command, ...args]`. Sent only with `session.launch_wrap`. */
+  wrap?: readonly [string, ...string[]];
 }
 
 export interface ProviderConfigChanges {
@@ -397,7 +429,13 @@ export type ProviderInput =
   | { type: "session.can_stop_runtime"; requestId: string; sessionId: string }
   /** Leave this attachment without stopping work it inserted into a shared session. */
   | { type: "session.detach"; requestId: string; sessionId: string }
-  | { type: "session.close"; requestId: string; sessionId: string };
+  | { type: "session.close"; requestId: string; sessionId: string }
+  /**
+   * Paseo stopped waiting for the request with this `requestId`, such as a catalogue refresh that
+   * passed its deadline. Stop its work and release what it started; Paseo ignores later events for
+   * it. Sent only when the connection offers `request.cancel`.
+   */
+  | { type: "request.cancel"; requestId: string };
 
 export interface ProviderThinkingOption {
   id: string;
@@ -819,6 +857,8 @@ export function requiredProviderCapabilities(input: ProviderInput): readonly Pro
   switch (input.type) {
     case "session.can_stop_runtime":
       return ["session.can_stop_runtime"];
+    case "request.cancel":
+      return ["request.cancel"];
     case "catalog":
     case "session.interrupt":
     case "session.close":
@@ -831,6 +871,7 @@ export function requiredProviderCapabilities(input: ProviderInput): readonly Pro
       const capabilities: ProviderCapability[] = [];
       if (input.persistence) capabilities.push("session.persistence");
       if (input.config.toolPolicy) capabilities.push("permission.tool_policy");
+      if (input.config.wrap) capabilities.push("session.launch_wrap");
       return capabilities;
     }
     case "session.prompt":
@@ -1155,6 +1196,7 @@ export const ProviderInputSchema: z.ZodType<ProviderInput> = z.discriminatedUnio
     })
     .strict(),
   z.object({ type: z.literal("session.close"), requestId: idSchema, sessionId: idSchema }).strict(),
+  z.object({ type: z.literal("request.cancel"), requestId: idSchema }).strip(),
 ]);
 
 const modeSchema = z
@@ -1672,3 +1714,20 @@ export const ProviderEventSchema: z.ZodType<ProviderEvent> = z.discriminatedUnio
     })
     .strip(),
 ]);
+
+export function parseProviderInput(input: unknown): ProviderInput {
+  const result = safeParseSkippingUnknownVariants(ProviderInputSchema, input);
+  if (!result.success) throw result.error;
+  return result.data;
+}
+
+/**
+ * Reads an event from a provider. Returns `null` for an event of a kind this Paseo does not know,
+ * which the caller drops; throws when the event is malformed.
+ */
+export function parseProviderEvent(event: unknown): ProviderEvent | null {
+  const result = safeParseSkippingUnknownVariants(ProviderEventSchema, event);
+  if (result.success) return result.data;
+  if (result.unknownVariant) return null;
+  throw result.error;
+}

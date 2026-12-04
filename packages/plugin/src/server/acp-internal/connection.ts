@@ -662,6 +662,7 @@ function newActivePrompt(turnId: string, settled: Promise<void>): ActivePrompt {
     turnId,
     settled,
     cancelling: false,
+    retired: false,
     wirePromptsInFlight: 1,
     wirePromptLane: Promise.resolve(),
     lastPromptResponseWireSeq: null,
@@ -1985,7 +1986,7 @@ class AcpRuntime {
     }
     this.updateSlots.flush();
     for (const permission of this.permissions.values()) {
-      permission.resolve({ outcome: { outcome: "cancelled" } });
+      permission.resolve({ outcome: { outcome: "cancelled" }, action: "cancel" });
     }
     this.permissions.clear();
     this.commandWaiter?.();

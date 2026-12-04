@@ -111,19 +111,23 @@ drops a fork carry that has to be re-applied.
 
 ## Build and typecheck signal (after the WIP commit)
 
-- `npm run build:client` (protocol, relay, client) now passes. Reaching that took removing the
-  dangling fork queue aliases from `protocol/src/messages.ts` and deleting the orphaned
-  `client/src/agent-queue-handle.ts`; both are marked QUEUE-PENDING and restore from `4b2f0d4cd`.
-- `npm run typecheck -w @getpaseo/server` reports 171 errors. Only 10 are inside
-  `server/agent-queue/`; the rest are the merge seams that still need work, led by
-  `server/session.ts` (63), `server/plugins/plugin-process.ts` (15), `server/agent/plugin-provider.ts`
-  (9), `server/agent/agent-manager.ts` (8), `server/plugins/plugin-process-protocol.ts` (7).
-  Typical shapes: `AgentQueueService` references left where the queue was retired,
-  `handleSendAgentMessage` and `reloadAgentSession` on the voice host resolving against the fork's
-  older `Session`, and `WorkspaceScriptsService.openTunnel` missing because the fork's scripts
-  service won that file over upstream's tunnel work.
-- `packages/plugin` was not typechecked after the client build; the earlier 1332-error run was
-  measured against stale workspace declarations, so treat that number as an upper bound only.
+- `npm run build:client` (protocol, relay, client) and `npm run build -w @getpaseo/plugin` both
+  pass on the merged tree. Reaching that took three fixes: remove the dangling fork queue aliases
+  from `protocol/src/messages.ts`, delete the orphaned `client/src/agent-queue-handle.ts` (both
+  marked QUEUE-PENDING and restorable from `4b2f0d4cd`), and restore upstream's plugin SDK surface
+  into the fork's `server/provider.ts` (`catalogRefresh`, `launchWrap`, `ProviderClientInfo`,
+  `request.cancel`, `parseProviderInput`, `parseProviderEvent`, `session.launch_wrap`) plus
+  `includeToolCall`/`turnEnd`/`interruptGraceMs`/`interruptKillGraceMs` in `server/acp.ts`.
+- `npm run typecheck -w @getpaseo/server` is down from 171 to 112 errors after those builds.
+  `session.ts` holds 63 of them, split between the queue retirement (`AgentQueueService`,
+  `AgentQueueSnapshot`, `agentQueueService` on `SessionOptions`) and the voice host mismatch
+  (`handleSendAgentMessage`, `reloadAgentSession` resolving against the fork's older `Session`).
+  The rest: `bootstrap.ts` 6, `agent-manager.ts` 6, `preprocess-image.ts` 5 (missing
+  `@silvia-odwyer/photon-node`), `websocket-server.ts` 3, `workspace-scripts-service.ts` 3
+  (`openTunnel` absent because the fork's scripts service won that file), and a tail of 1-2 line
+  misses.
+- The earlier 1332-error count was measured against stale workspace declarations and should be
+  ignored.
 
 ## Next steps after the queue decision
 

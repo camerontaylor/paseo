@@ -71,6 +71,10 @@ export interface AcpOptions {
    * keep the turn open. Defaults to all tool calls.
    */
   includeToolCall?: (toolCall: AcpToolCallSnapshot) => boolean;
+  /** Grace period before an unresponsive turn's interrupt escalates. Defaults to 10s. */
+  interruptGraceMs?: number;
+  /** Grace period after the interrupt kill signal. Defaults to 2s. */
+  interruptKillGraceMs?: number;
   /**
    * For an agent that streams history after its session/load response: publish the session
    * as ready once this long passes without a history update.
