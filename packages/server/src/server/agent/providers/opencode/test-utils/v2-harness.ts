@@ -3,7 +3,6 @@ import type {
   SessionInfo,
   SessionMessageInfo,
   SessionCreateInput,
-  SessionLogItem,
   SessionInstructionsEntryPutInput,
 } from "@opencode/client";
 import type { V2Api } from "../v2/api.js";

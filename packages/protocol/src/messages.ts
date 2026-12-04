@@ -1786,8 +1786,6 @@ export const SendAgentMessageRequestSchema = z.object({
   /** Accepts full ID, unique prefix, or exact full title (server resolves). */
   agentId: z.string(),
   text: z.string(),
-  /** Explicit skill selection: a name selects, `null` clears, omission leaves it unchanged. */
-  skill: z.string().nullable().optional(),
   /** Opaque sender identity for agent-originated prompts. */
   sourceAgentId: z.string().min(1).optional(),
   sourceAgentServerId: z.string().min(1).optional(),
@@ -9067,10 +9065,6 @@ export type DictationStreamCancelMessage = z.infer<typeof DictationStreamCancelM
 export type CreateAgentRequestMessage = z.infer<typeof CreateAgentRequestMessageSchema>;
 export type AgentAttachment = z.infer<typeof AgentAttachmentSchema>;
 export type AgentAttachmentWire = z.infer<typeof AgentAttachmentWireSchema>;
-// QUEUE-PENDING: the fork's durable-queue schemas (QueuedAgentMessageSchema,
-// QueuedAgentMessageImageSchema, QueuedComposerAttachmentSchema, AgentQueueUpdateMessageSchema)
-// and these aliases were removed with the queue retirement; restore them from 4b2f0d4cd if the
-// fork queue stays.
 export type ForgeChangeRequestAttachment = z.infer<typeof ForgeChangeRequestAttachmentSchema>;
 export type ForgeIssueAttachment = z.infer<typeof ForgeIssueAttachmentSchema>;
 export type UploadedFileAttachment = z.infer<typeof UploadedFileAttachmentSchema>;

@@ -38,6 +38,8 @@ const CopilotUsageResponseSchema = z.object({
 });
 
 async function readToken(input: UsageInput): Promise<string | undefined> {
+  // A configured provider account uses only the token the user attached to it.
+  if ("providerId" in input) return input.accessToken;
   if (input.store === "env") return process.env[input.locator];
   try {
     const raw = await fs.readFile(input.locator, "utf8");
@@ -74,6 +76,16 @@ async function discoverFromEnv(
 
 export async function discover(): Promise<UsageAccount[]> {
   return discoverFromEnv(process.env);
+}
+
+/**
+ * The account behind an input. A configured provider account is its own identity even without a
+ * token, so the row stays visible with the label the user chose.
+ */
+export async function identify(input: UsageInput): Promise<{ key: string; label?: string } | null> {
+  if ("providerId" in input) return { key: `provider.${input.providerId}`, label: input.label };
+  const token = await readToken(input);
+  return token ? { key: "default" } : null;
 }
 
 export async function discoverSession(

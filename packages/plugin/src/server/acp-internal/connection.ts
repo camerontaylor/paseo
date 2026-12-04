@@ -13,6 +13,7 @@ import {
   type CreateElicitationRequest,
   type CreateElicitationResponse,
   type NewSessionResponse,
+  type PromptResponse,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionConfigOption,
@@ -1419,6 +1420,97 @@ class AcpRuntime {
     });
   }
 
+  /** Keeps the last reported usage current and publishes it for this turn. */
+  private recordWireUsage(usage: NonNullable<PromptResponse["usage"]>, turnId: string): void {
+    this.lastUsage = {
+      ...this.lastUsage,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cachedInputTokens: usage.cachedReadTokens ?? undefined,
+    };
+    this.emit({
+      type: "session.usage",
+      sessionId: this.options.boundarySessionId,
+      turnId,
+      usage: this.lastUsage,
+    });
+  }
+
+  /**
+   * Settles the wire response of an admitted prompt: usage, turn end, deferral, and the shared
+   * or vendor turn bookkeeping that decides who owns the turn's terminal event.
+   */
+  private async settleWirePrompt({
+    activePrompt,
+    response,
+    turnId,
+    releaseResponse,
+  }: {
+    activePrompt: ActivePrompt;
+    response: PromptResponse;
+    turnId: string;
+    releaseResponse: () => void;
+  }): Promise<void> {
+    const correlation = this.promptCorrelation(response);
+    const sharedExecution = correlation?.turnId != null && correlation.role !== "none";
+    if (activePrompt.retired) {
+      releaseResponse();
+      return;
+    }
+    if (response.usage && !sharedExecution) this.recordWireUsage(response.usage, turnId);
+    const state = response.stopReason === "cancelled" ? "canceled" : "completed";
+    if (state === "completed" && !sharedExecution) {
+      if (this.failTurnIfNeeded(activePrompt, response.stopReason, turnId, releaseResponse)) return;
+    }
+    if (await this.deferTurnIfNeeded(activePrompt, response, sharedExecution, releaseResponse))
+      return;
+    if (this.activePrompt?.turnId === turnId) this.activePrompt = null;
+    this.finishTurnPermissions(turnId);
+    if (correlation === null || correlation.role === "none" || correlation.turnId === null) {
+      this.endLocalTurn(turnId, state);
+    } else {
+      this.reportPromptUsage(correlation, turnId, response);
+      this.finishSharedTurn(correlation.turnId, turnId, state);
+    }
+    releaseResponse();
+  }
+
+  /** Ends the turn as failed when the provider reported a failure; true when it did. */
+  private failTurnIfNeeded(
+    activePrompt: ActivePrompt,
+    stopReason: PromptResponse["stopReason"],
+    turnId: string,
+    releaseResponse: () => void,
+  ): boolean {
+    const failure = this.evaluateTurnEnd(activePrompt, stopReason);
+    if (!failure) return false;
+    this.finishTurnPermissions(turnId);
+    if (this.activePrompt?.turnId === turnId) this.activePrompt = null;
+    this.endLocalTurn(turnId, "failed", failure.error);
+    releaseResponse();
+    return true;
+  }
+
+  /**
+   * Hands the turn to the deferred path when the provider ended it with background tools running;
+   * true when it did. The wire is released first, because updates that follow end_turn (a tool
+   * reclassified as a daemon) decide whether to defer, and settling a deferred turn waits on them.
+   */
+  private async deferTurnIfNeeded(
+    activePrompt: ActivePrompt,
+    response: PromptResponse,
+    sharedExecution: boolean,
+    releaseResponse: () => void,
+  ): Promise<boolean> {
+    if (sharedExecution || response.stopReason !== "end_turn") return false;
+    if (this.options.options.acpOptions?.deferTurnOnRunningTools === undefined) return false;
+    releaseResponse();
+    await this.drainNotifications();
+    if (!this.shouldDeferTurn(activePrompt)) return false;
+    await this.settleDeferredPrompt(activePrompt);
+    return true;
+  }
+
   private async admitPrompt(
     input: Extract<ProviderInput, { type: "session.prompt" }>,
     stopGeneration: number,
@@ -1526,74 +1618,19 @@ class AcpRuntime {
       async (response): Promise<void> => {
         await this.drainNotifications();
         activePrompt.wirePromptsInFlight -= 1;
-        const correlation = this.promptCorrelation(response);
-        const sharedExecution = correlation?.turnId != null && correlation.role !== "none";
-        if (activePrompt.retired) {
-          releaseResponse();
-          return undefined;
-        }
-        if (response.usage && !sharedExecution) {
-          this.lastUsage = {
-            ...this.lastUsage,
-            inputTokens: response.usage.inputTokens,
-            outputTokens: response.usage.outputTokens,
-            cachedInputTokens: response.usage.cachedReadTokens ?? undefined,
-          };
-          this.emit({
-            type: "session.usage",
-            sessionId: this.options.boundarySessionId,
-            turnId,
-            usage: this.lastUsage,
-          });
-        }
-        const state = response.stopReason === "cancelled" ? "canceled" : "completed";
-        if (state === "completed" && !sharedExecution) {
-          const turnFailure = this.evaluateTurnEnd(activePrompt, response.stopReason);
-          if (turnFailure) {
-            this.finishTurnPermissions(turnId);
-            if (this.activePrompt?.turnId === turnId) this.activePrompt = null;
-            this.endLocalTurn(turnId, "failed", turnFailure.error);
-            releaseResponse();
-            return undefined;
-          }
-        }
-        if (
-          response.stopReason === "end_turn" &&
-          !sharedExecution &&
-          this.options.options.acpOptions?.deferTurnOnRunningTools !== undefined
-        ) {
-          // Release the wire first: updates that follow end_turn (a tool reclassified as a
-          // daemon) decide whether to defer, and settling a deferred turn waits on them.
-          releaseResponse();
-          await this.drainNotifications();
-          if (this.shouldDeferTurn(activePrompt)) {
-            await this.settleDeferredPrompt(activePrompt);
-            return undefined;
-          }
-        }
-        if (this.activePrompt?.turnId === turnId) this.activePrompt = null;
-        this.finishTurnPermissions(turnId);
-        if (correlation === null || correlation.role === "none" || correlation.turnId === null) {
-          this.endLocalTurn(turnId, state);
-        } else {
-          this.reportPromptUsage(correlation, turnId, response);
-          this.finishSharedTurn(correlation.turnId, turnId, state);
-        }
-        releaseResponse();
-        return undefined;
+        return this.settleWirePrompt({ activePrompt, response, turnId, releaseResponse });
       },
       async (error): Promise<void> => {
         await this.drainNotifications();
         activePrompt.wirePromptsInFlight -= 1;
         if (activePrompt.retired) {
           releaseResponse();
-          return undefined;
+          return;
         }
         this.finishTurnPermissions(turnId);
         if (this.activePrompt?.turnId === turnId) this.activePrompt = null;
         this.endLocalTurn(turnId, "failed", { message: describeError(error) });
         releaseResponse();
-        return undefined;
       },
     );
     activePrompt.settled = settled;

@@ -10,6 +10,75 @@ Remove side conversations from the fork. Layout restore drops saved side
 conversation tabs, and the daemon returns a correlated error for older clients
 that still request a side conversation.
 
+## 0.19.1 base decision — 2026-12-05
+
+Merge upstream `v0.19.1` (`a9a803be5`) into committed custom `4b2f0d4cd`; merge
+base `1fea66215`.
+
+**Adopt upstream's durable prompt queue and delete the fork's.** Upstream v0.19.1
+ships the same behaviour end to end: sqlite-backed agent messages
+(`packages/server/src/server/agent/agent-messages/`), held/state/seq delivery,
+`agent.queue.sync`/`withdraw`/`promote` RPCs, `agent.queue.update`, receipts with
+accept/complete, and `packages/app/src/composer/queue/` in the app. The fork
+queue is retired, not ported: `packages/server/src/server/agent-queue/` (service,
+store, send-or-queue, tests), `daemon-e2e/agent-queue-mirroring.e2e.test.ts`,
+`packages/app/src/composer/queue-sync.ts` (+ test),
+`packages/app/src/stores/queue-outbox-store/`,
+`packages/app/src/contexts/session-queue-resume.test.tsx`,
+`CLIENT_CAPS.durableAgentQueue`, the app's queue snapshot fields on the session
+store, and `docs/queue-mirroring.md` with its links. The plugin `.queue` handle
+(`withdraw`/`promote`/`sync`) is upstream's now; the fork-only enqueue/`retry`
+variant is gone with the docs that described it.
+
+Re-expressed on upstream so the fork's voice lane keeps working: spoken prompts
+still always enqueue rather than interrupt, through
+`AgentMessageDelivery.enqueue` with `activeTurnBehavior: "queue"` and
+`wrapSpokenInput`, and `voice.input.receipts.read` answers from
+`agentMessages.list()` filtered by the spoken-input attachment prefix, so a
+receipt still names the client message that produced it.
+
+**Adopt upstream tunnels (#11490) and delete the fork's service proxy.** The
+fork's `service-proxy.ts`, its route store wiring, the `serviceProxy` daemon
+config surface it served, and `docs/service-proxy.md` are gone; workspace
+services project their tunnel through `packages/server/src/server/tunnels/`.
+Remaining `serviceProxy` mentions are upstream's legacy config keys and the
+`COMPAT(serviceProxyRemoved)` URL fields kept for older clients.
+
+**Keep package.json script discovery on top of upstream's tunnel projection.**
+Upstream rewrote `script-status-projection.ts` and `worktree-bootstrap.ts` around
+tunnels, so the fork's discovery was re-applied there rather than carried as a
+second projection: `list` parks `discoverPackageScripts` results on the runtime
+store, the projection merges them under paseo.json entries and tags payloads
+with `packageJson`, and `spawnWorkspaceScript` resolves a
+`package.json:<path>:<name>` id to the package manager's run command in that
+directory. `server_info.features.packageJsonScripts` is still advertised. In
+the app the same gate keeps discovery lazy: the scripts menu and the header
+scripts button pass `menuOpen` to `useWorkspaceScriptsMenuPages`, so
+`listWorkspaceScripts` runs only while a menu is open.
+
+**Restored after the merge silently dropped them.** A byte-identical-to-upstream
+copy of a fork file loses its carries without any conflict to resolve. These
+were re-applied: `replaceProviders`/`renameProviders`/
+`appendSystemPromptExcludedProviders` in `daemon-config-store.ts` and the
+daemon bootstrap; the voice receipt identity map in `websocket-server.ts`
+(`principalId`/`clientId`/`attachmentId`/generation) plus
+`features.checkoutBaseRefSet`; `setCheckoutBaseRef` on the client core, because
+upstream reduced `daemon-client.ts` to a six-line re-export shim; the provider
+icon carries in the model selector and provider selection; the sidebar row's
+status pulse; `resolveInlinePathOpen` in `path-open.ts`; the Windows one-way
+`killPtyProcess` guard alongside upstream's `forceKillPtyProcess` tree kill; and
+provider-account `identify` in the claude, codex and copilot usage plugins.
+
+**Dropped: the fork's per-message `skill` send option.** Upstream models skills
+as agent-profile selection plus prompt metadata, and the app no longer sends a
+skill with a prompt (the skill autocomplete inserts text). The wire field,
+`SendMessageOptions.skill`, and the daemon-side forwarding are removed.
+
+Carries kept through the merge: the ACP prompt lane with shared/vendor turns,
+steering and detach; companion stream, artifacts, pins and Q&A; provider
+accounts; voice receipts; native config; session metrics; the desktop
+`build:version` wrapper and the app `pretypecheck` hook.
+
 ## 0.17.4 base decision — 2026-11-25
 
 Merge upstream `v0.17.4` (`2b3559b10`: upstream main `1fea66215` plus four

@@ -421,6 +421,9 @@ export async function discover(
       : await sessionRoutes(scope, lookup);
   const accounts: UsageAccount[] = [];
   for (const input of candidates) {
+    // COMPAT(providerAccounts): fork carry. Configured provider accounts are appended by the
+    // daemon after discovery and identified per account, never discovered from a login store.
+    if ("providerId" in input) continue;
     const credentials = await resolveClaudeCredentials(input, lookup);
     if (!credentials) continue;
     const harness = { pi: "Pi", omp: "OMP", claude: "Claude", keychain: "Claude" }[
@@ -581,6 +584,9 @@ export async function resolveClaudeCredentials(
   input: UsageInput,
   lookup: ClaudeCredentialLookup = {},
 ): Promise<ClaudeCredentialRecord | null> {
+  // A configured provider account reads only its own directory, never the default home or keychain.
+  if ("providerId" in input)
+    return input.configDir ? readCredentialFile(join(input.configDir, ".credentials.json")) : null;
   const route = input.route;
   if (route.store === "claude") return readCredentialFile(route.path);
   if (route.store === "keychain")
@@ -717,10 +723,7 @@ export async function fetchUsage(
 
   const credentials = await resolveClaudeCredentials(input, credentialLookup);
   if (!credentials) throw new Error("Claude login store no longer exists");
-  const refreshedBy =
-    input.route.store === "claude" || input.route.store === "keychain"
-      ? "claude"
-      : input.route.store;
+  const refreshedBy = refreshedByLabel(input);
   if (
     credentials.expires !== undefined &&
     credentials.expires <= (credentialLookup.now ?? Date.now)()
@@ -739,7 +742,7 @@ export async function fetchUsage(
     verification = await verifyLoginAccount({
       token: oauth.accessToken,
       login,
-      accountKey: input.accountKey,
+      accountKey: "route" in input ? input.accountKey : undefined,
       fetchApi,
       now,
     });
@@ -777,9 +780,37 @@ export async function fetchUsage(
   };
 }
 
+/**
+ * The label a refresh hint names: the provider account's own id, or the CLI that owns
+ * the login store. Both keychain and file stores belong to the `claude` CLI.
+ */
+function refreshedByLabel(input: UsageInput): string {
+  if ("providerId" in input) return input.providerId;
+  const store = input.route.store;
+  return store === "claude" || store === "keychain" ? "claude" : store;
+}
+
 /** A login's identity across token refreshes: its credential locator. */
 function loginKey(input: UsageInput): string {
+  if ("providerId" in input) return hashAccountKey(`provider.${input.providerId}`);
   return hashAccountKey(JSON.stringify(input.route, Object.keys(input.route).sort()));
+}
+
+/**
+ * The account behind an input. A configured provider account is its own identity even before a
+ * credential exists, so the row stays visible with the label the user chose.
+ */
+export async function identify(
+  input: UsageInput,
+  fetchApi: typeof fetch = fetch,
+  now: () => number = Date.now,
+  credentialLookup: ClaudeCredentialLookup = {},
+): Promise<ClaudeAccountIdentity | null> {
+  if ("providerId" in input) return { key: `provider.${input.providerId}`, label: input.label };
+  const credentials = await resolveClaudeCredentials(input, credentialLookup);
+  if (!credentials) return null;
+  const identity = await readProfile(credentials.oauth.accessToken, loginKey(input), fetchApi, now);
+  return "status" in identity ? null : identity;
 }
 
 interface OAuthApiCall {

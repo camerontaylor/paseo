@@ -220,8 +220,11 @@ function inspectAssistantFileLink(input: {
     resolution.kind === "needsLookup"
       ? resolution.target
       : (resolution.value as { kind: "file"; target: InlinePathTarget }).target;
-  const written = normalizeInlinePathTarget(target.path, workspaceRoot);
-  if (!written) return null;
+  const written = normalizeInlinePathTarget(target.path, {
+    sourceCwd: relativePathBase ?? workspaceRoot,
+    workspaceRoot,
+  });
+  if (!written || "error" in written) return null;
 
   const lookup = async (): Promise<AssistantFileLinkPath | null> => {
     try {
@@ -238,6 +241,7 @@ function inspectAssistantFileLink(input: {
       const destination = await resolveInlinePathDestination({
         target: found,
         workspaceRoot: workspaceRoot ?? "",
+        sourceCwd: relativePathBase ?? workspaceRoot,
         resolveRelativeFiles: true,
         client: client?.listDirectory
           ? {

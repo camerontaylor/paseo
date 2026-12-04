@@ -1018,6 +1018,36 @@ function resolveResumeWorkspaceId({
   return options?.workspaceId ?? record?.workspaceId;
 }
 
+/**
+ * The launch metadata a resumed agent inherits: the persisted record wins over the caller's
+ * overrides, because a queued setMetadata ahead of this resume has saved a newer record.
+ */
+function resumeLaunchMetadata({
+  record,
+  options,
+  config,
+  purpose,
+  workspaceId,
+}: {
+  record: StoredAgentRecord | null;
+  options: ResumeAgentOptions | undefined;
+  config: AgentSessionConfig;
+  purpose: AgentResumePurpose;
+  workspaceId: string | undefined;
+}) {
+  const entity = record ?? options;
+  return {
+    reason: "resume" as const,
+    purpose,
+    workspaceId,
+    title: record?.title ?? config.title ?? null,
+    background: record?.background ?? options?.background,
+    ...agentEntityData(entity),
+    approveProjectResources: options?.approveProjectResources === true,
+    internal: entity?.internal,
+  };
+}
+
 function validateAgentId(agentId: string, source: string): string {
   const result = AgentIdSchema.safeParse(agentId);
   if (!result.success) {
@@ -2390,16 +2420,13 @@ export class AgentManager {
       storedConfig.cwd,
       paseoToolPolicy,
       launchEnv,
-      {
-        reason: "resume",
+      resumeLaunchMetadata({
+        record,
+        options,
+        config: mergedConfig,
         purpose,
         workspaceId,
-        title: record?.title ?? mergedConfig.title ?? null,
-        background: record?.background ?? options?.background,
-        ...agentEntityData(record ?? options),
-        approveProjectResources: options?.approveProjectResources === true,
-        internal: (record ?? options)?.internal,
-      },
+      }),
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(
       this.loadedSessionLaunchConfig(loadsNativeConfig, launchConfig, overrides),
@@ -4901,7 +4928,6 @@ export class AgentManager {
     }
     let effectivePrompt = prompt;
     try {
-      if (promptStart?.beforeDispatch) await promptStart.beforeDispatch();
       if (pendingRun.settled) throw new AgentTurnStartCanceledError();
       // A rewind still open from an earlier failure must settle before the conversation moves on.
       await this.settleOpenRewind(agent, { judge: false });
@@ -5082,6 +5108,37 @@ export class AgentManager {
     yield* this.streamAgent(agentId, prompt, options, promptStart);
   }
 
+  private rejectStreamIfBusy({
+    agent,
+    agentId,
+    options,
+    switchReservationToken,
+  }: {
+    agent: ManagedAgent;
+    agentId: string;
+    options: AgentPromptSubmissionOptions | undefined;
+    switchReservationToken: string | undefined;
+  }): void {
+    const busy =
+      Boolean(agent.activeForegroundTurnId) ||
+      this.runs.hasRun(agentId) ||
+      this.hasOtherProviderSwitchReservation(agentId, switchReservationToken) ||
+      (options?.requireNoPendingPermissions === true && agent.pendingPermissions.size > 0);
+    if (!busy) return;
+    this.logger.trace(
+      {
+        agentId,
+        provider: agent.provider,
+        sessionId: agent.persistence?.sessionId ?? undefined,
+        turnId: agent.activeForegroundTurnId ?? undefined,
+        lifecycle: agent.lifecycle,
+        hasTrackedRun: this.runs.hasRun(agentId),
+      },
+      "agent.manager.stream.reject",
+    );
+    throw new AgentRunBusyError(agentId);
+  }
+
   streamAgent(
     agentId: string,
     prompt: AgentPromptInput,
@@ -5108,25 +5165,7 @@ export class AgentManager {
       "agent.manager.stream.request",
     );
     const switchReservationToken = promptStart?.switchReservationToken;
-    if (
-      existingAgent.activeForegroundTurnId ||
-      this.runs.hasRun(agentId) ||
-      this.hasOtherProviderSwitchReservation(agentId, switchReservationToken) ||
-      (options?.requireNoPendingPermissions && existingAgent.pendingPermissions.size > 0)
-    ) {
-      this.logger.trace(
-        {
-          agentId,
-          provider: existingAgent.provider,
-          sessionId: existingAgent.persistence?.sessionId ?? undefined,
-          turnId: existingAgent.activeForegroundTurnId ?? undefined,
-          lifecycle: existingAgent.lifecycle,
-          hasTrackedRun: this.runs.hasRun(agentId),
-        },
-        "agent.manager.stream.reject",
-      );
-      throw new AgentRunBusyError(agentId);
-    }
+    this.rejectStreamIfBusy({ agent: existingAgent, agentId, options, switchReservationToken });
 
     const agent = existingAgent;
     const isReplacement = agent.pendingReplacement;

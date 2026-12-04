@@ -52,6 +52,7 @@ import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-messag
 import type {
   AgentRefreshedStatusPayloadSchema,
   CheckoutRenameBranchResponseSchema,
+  CheckoutBaseRefSetResponseSchema,
   RenameTerminalResponseSchema,
   RestartRequestedStatusPayloadSchema,
   ShutdownRequestedStatusPayloadSchema,
@@ -539,8 +540,6 @@ export interface SendMessageOptions {
   sourceAgentServerId?: string;
   sessionMode?: string;
   messageId?: string;
-  /** A name selects an explicit skill, `null` clears it; omission leaves it unchanged. */
-  skill?: string | null;
   /**
    * Agent sources default to queue: wait for the running turn to end. Non-agent sources default to
    * interrupt and may also pass steer or queue.
@@ -672,6 +671,7 @@ type CheckoutPrStatusPayload = CheckoutPrStatusResponse["payload"];
 type PullRequestTimelinePayload = PullRequestTimelineResponse["payload"];
 type CheckoutSwitchBranchPayload = CheckoutSwitchBranchResponse["payload"];
 export type RenameBranchResult = z.infer<typeof CheckoutRenameBranchResponseSchema>["payload"];
+export type SetCheckoutBaseRefResult = z.infer<typeof CheckoutBaseRefSetResponseSchema>["payload"];
 type StashSavePayload = StashSaveResponse["payload"];
 type StashPopPayload = StashPopResponse["payload"];
 type StashListPayload = StashListResponse["payload"];
@@ -1077,6 +1077,11 @@ export interface UpdateScheduleOptions {
 export interface RenameBranchInput {
   cwd: string;
   branch: string;
+  requestId?: string;
+}
+export interface SetCheckoutBaseRefInput {
+  cwd: string;
+  baseRef: string;
   requestId?: string;
 }
 export interface RenameTerminalInput {
@@ -4714,7 +4719,6 @@ export class DaemonClientCore {
       sourceAgentServerId: options.sourceAgentServerId,
       sessionMode: options.sessionMode,
       ...(messageId ? { messageId } : {}),
-      ...(options.skill !== undefined ? { skill: options.skill } : {}),
       activeTurnBehavior,
       images: options.images,
       attachments: options.attachments,
@@ -5213,12 +5217,23 @@ export class DaemonClientCore {
   // Audio / Voice
   // ============================================================================
 
-  async setVoiceMode(enabled: boolean, agentId?: string): Promise<SetVoiceModePayload> {
+  async setVoiceMode(
+    enabled: boolean,
+    agentId?: string,
+    input?: {
+      /** Voice attachment identity; the host binds its transport generation to it. */
+      attachmentId?: string;
+      /** Supplied when an existing attachment reclaims itself after a reconnect. */
+      generation?: string;
+    },
+  ): Promise<SetVoiceModePayload> {
     const requestId = this.createRequestId();
     const message = this.codec.parseInbound({
       type: "set_voice_mode",
       enabled,
       ...(agentId ? { agentId } : {}),
+      ...(input?.attachmentId ? { attachmentId: input.attachmentId } : {}),
+      ...(input?.generation ? { generation: input.generation } : {}),
       requestId,
     });
     const response = await this.sendRequest({
@@ -5244,8 +5259,42 @@ export class DaemonClientCore {
     return response;
   }
 
-  async sendVoiceAudioChunk(audio: string, format: string, isLast = false): Promise<void> {
-    return this.sendSessionMessageStrict({ type: "voice_audio_chunk", audio, format, isLast });
+  async sendVoiceAudioChunk(
+    audio: string,
+    format: string,
+    isLast = false,
+    transport?: VoiceTransport,
+  ): Promise<void> {
+    return this.sendSessionMessageStrict({
+      type: "voice_audio_chunk",
+      audio,
+      format,
+      isLast,
+      ...transport,
+    });
+  }
+
+  /** Reads this attachment's delivery receipts so the panel can show truthful state. */
+  async readVoiceInputReceipts(input: {
+    agentId: string;
+    attachmentId: string;
+    generation: string;
+    after?: string;
+    limit?: number;
+  }): Promise<
+    Extract<SessionOutboundMessage, { type: "voice.input.receipts.read.response" }>["payload"]
+  > {
+    const requestId = this.createRequestId();
+    const response = await this.sendRequest({
+      requestId,
+      message: { type: "voice.input.receipts.read.request", requestId, ...input },
+      select: (msg) =>
+        msg.type === "voice.input.receipts.read.response" && msg.payload.requestId === requestId
+          ? msg.payload
+          : null,
+    });
+    if (response.error) throw new Error(response.error);
+    return response;
   }
 
   async startDictationStream(dictationId: string, format: string): Promise<void> {
@@ -5467,12 +5516,17 @@ export class DaemonClientCore {
     this.sendSessionMessageStrict({ type: "dictation_stream_cancel", dictationId });
   }
 
-  async abortRequest(): Promise<void> {
-    this.sendSessionMessage({ type: "abort_request" });
+  async abortRequest(transport?: VoiceTransport): Promise<void> {
+    this.sendSessionMessage({ type: "abort_request", ...transport });
   }
 
-  async audioPlayed(id: string): Promise<void> {
-    this.sendSessionMessage({ type: "audio_played", id });
+  async audioPlayed(id: string, error?: string, transport?: VoiceTransport): Promise<void> {
+    this.sendSessionMessageStrict({
+      type: "audio_played",
+      id,
+      ...(error !== undefined ? { error } : {}),
+      ...transport,
+    });
   }
 
   // ============================================================================
@@ -5918,6 +5972,19 @@ export class DaemonClientCore {
         branch: input.branch,
       },
       responseType: "checkout.rename_branch.response",
+    });
+  }
+
+  async setCheckoutBaseRef(input: SetCheckoutBaseRefInput): Promise<SetCheckoutBaseRefResult> {
+    this.requireCheckoutBaseRefSupport();
+    return this.sendCorrelatedSessionRequest({
+      requestId: input.requestId,
+      message: {
+        type: "checkout.base_ref.set.request",
+        cwd: input.cwd,
+        baseRef: input.baseRef,
+      },
+      responseType: "checkout.base_ref.set.response",
     });
   }
 
@@ -7103,6 +7170,9 @@ export class DaemonClientCore {
         requestId,
         message: {
           type: "usage.list_reports.request",
+          // COMPAT(usageReportsStreaming): added in v0.11.1, remove after 2027-04-08.
+          // A host that does not stream answers with the full list in its response instead.
+          streaming: features?.usageReportsStreaming === true ? true : undefined,
           requestId,
           forceRefresh: options?.forceRefresh,
           reportIds: options?.reportIds,
@@ -8105,6 +8175,14 @@ export class DaemonClientCore {
     // COMPAT(daemonConfigReload): added in v0.4.0, remove gate after 2027-02-14.
     if (this.lastServerInfoMessage?.features?.daemonConfigReload !== true) {
       throw new Error("Update the host to reload daemon configuration.");
+    }
+  }
+
+  private requireCheckoutBaseRefSupport(): void {
+    // COMPAT(checkoutBaseRefSet): added in fork v0.10.1, remove after 2027-09-30. An older
+    // daemon cannot parse the request, so the client must not send it.
+    if (this.lastServerInfoMessage?.features?.checkoutBaseRefSet !== true) {
+      throw new Error("Update the host to change the comparison base.");
     }
   }
 

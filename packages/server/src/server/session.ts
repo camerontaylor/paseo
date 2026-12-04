@@ -20,11 +20,11 @@ import { searchTimeline } from "./agent/chat-search/index.js";
 import type { BrowserToolsBroker } from "./browser-tools/broker.js";
 import { BrowserAutomationHostCapabilitySchema } from "@getpaseo/protocol/browser-automation/capabilities";
 import type {
+  AgentAttachment,
   AgentCompanionUpdateEntryRequestMessage,
   SessionEventSubscription,
   UsageReportEntry,
   ProviderUsage,
-  AgentQueueSnapshot,
 } from "@getpaseo/protocol/messages";
 import { relative } from "node:path";
 import { isAbsolute } from "node:path";
@@ -112,7 +112,6 @@ import {
   waitForAgentRunStartWithTimeout,
   unarchiveAgentState,
 } from "./agent/agent-prompt.js";
-import { sendOrQueuePromptToAgent } from "./agent-queue/send-or-queue.js";
 import {
   resolveCreateAgentTitles,
   resolveFirstAgentPromptTitle,
@@ -228,6 +227,7 @@ import {
   type WorkspaceMutation,
   type WorkspaceRegistry,
 } from "./workspace-registry.js";
+import { wrapSpokenInput } from "./voice-config.js";
 import { isVoicePermissionAllowed } from "./voice-permission-policy.js";
 import {
   ProjectIconReader,
@@ -543,26 +543,6 @@ const nodeSessionFileSystem: SessionFileSystem = {
 
 // Stub types for features under development (modules not yet available)
 type AgentMcpTransportFactory = () => Promise<unknown>;
-
-/** Collapses an optional injected subsystem to its settled nullable form. */
-function nullable<T>(value?: T | null): T | null {
-  return value ?? null;
-}
-
-const AGENT_QUEUE_RESPONSE_TYPES = {
-  "agent.queue.enqueue.request": "agent.queue.enqueue.response",
-  "agent.queue.update.request": "agent.queue.update.response",
-  "agent.queue.reorder.request": "agent.queue.reorder.response",
-  "agent.queue.delete.request": "agent.queue.delete.response",
-  "agent.queue.retry.request": "agent.queue.retry.response",
-  "agent.queue.send_now.request": "agent.queue.send_now.response",
-  "agent.queue.list.request": "agent.queue.list.response",
-} as const;
-
-type AgentQueueRequestMessage = Extract<
-  SessionInboundMessage,
-  { type: keyof typeof AGENT_QUEUE_RESPONSE_TYPES }
->;
 
 export interface SessionOptions {
   connectedHosts?: ConnectedHosts;
@@ -914,8 +894,6 @@ export class Session {
   private readonly createNetworkTunnelTicket: SessionOptions["createNetworkTunnelTicket"];
   private readonly clientId: string;
   private readonly authorization: SessionAuthorization;
-  private readonly agentQueueService: AgentQueueService | null;
-  private unsubscribeAgentQueue: (() => void) | null = null;
   private appVersion: string | null;
   private clientCapabilities: ReadonlySet<ClientCapability>;
   private readonly sessionId: string;
@@ -1157,8 +1135,6 @@ export class Session {
     });
     this.agentManager = agentManager;
     this.agentStorage = agentStorage;
-    this.agentQueueService = nullable(options.agentQueueService);
-    this.unsubscribeAgentQueue = this.subscribeToAgentQueueMutations();
     this.projectRegistry = projectRegistry;
     this.workspaceRegistry = workspaceRegistry;
     this.directorySync = resolveDirectorySync(directorySync);
@@ -1560,20 +1536,8 @@ export class Session {
               agentStorage: this.agentStorage,
               logger: this.sessionLogger,
             }),
-          reloadAgentSession: (agentId, overrides, reloadOptions) =>
-            this.agentManager.reloadAgentSession(agentId, overrides, reloadOptions),
           sendSpokenInput: async (agentId, text, messageId) => {
-            // Speech enqueues so acceptance is one identity and a busy turn is never
-            // interrupted by voice. The queue holds it, and dispatches after the turn.
-            await this.handleSendAgentMessage(
-              agentId,
-              text,
-              messageId,
-              undefined,
-              undefined,
-              undefined,
-              { spokenInput: true },
-            );
+            await this.enqueueSpokenInput(agentId, text, messageId);
           },
         },
         logger: this.sessionLogger,
@@ -3570,7 +3534,7 @@ export class Session {
   }
 
   private dispatchAgentLifecycleMessage(msg: SessionInboundMessage): Promise<void> | undefined {
-    return this.dispatchAgentQueueMessage(msg) ?? this.dispatchAgentLifecycleOperation(msg);
+    return this.dispatchVoiceMessage(msg) ?? this.dispatchAgentLifecycleOperation(msg);
   }
 
   private dispatchAgentLifecycleOperation(msg: SessionInboundMessage): Promise<void> | undefined {
@@ -10371,7 +10335,6 @@ export class Session {
           agentStorage: this.agentStorage,
           agentId,
           prompt,
-          ...(msg.skill === undefined ? {} : { runOptions: { skill: msg.skill } }),
           text: msg.text,
           attachments: msg.images?.length ? undefined : msg.attachments,
           ...(msg.images?.length ? { resolveAttachments: () => this.queuedAttachments(msg) } : {}),
@@ -10452,29 +10415,32 @@ export class Session {
   }
 
   /**
-   * Mirrors queue mutations to this session's clients. Delivery is gated per
-   * source on the durableAgentQueue capability, so a client whose outbound
-   * union predates the fork never sees an event type it cannot parse.
+   * Speech always takes the durable queue, idle or busy, so the daemon answers
+   * speech with one identity and a running turn is never interrupted by voice.
    */
-  private subscribeToAgentQueueMutations(): (() => void) | null {
-    const service = this.agentQueueService;
-    if (!service) {
-      return null;
-    }
-    return service.subscribeToMutations((snapshot) => {
-      this.emit({ type: "agent.queue.update", payload: snapshot });
+  private async enqueueSpokenInput(
+    agentId: string,
+    text: string,
+    messageId: string,
+  ): Promise<void> {
+    await this.prepareAgentMessage(agentId, text);
+    const receipt = await this.agentMessages.enqueue({
+      recipientId: agentId,
+      messageId,
+      text: wrapSpokenInput(text),
+      activeTurnBehavior: "queue",
+      clearPendingPermissions: true,
     });
+    void receipt.dispatched.catch((error) => {
+      if (error instanceof Error && error.name === "AbortError") return;
+      this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
+    });
+    await this.agentQueue.flush({ agentId });
   }
 
-  private dispatchAgentQueueMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+  private dispatchVoiceMessage(msg: SessionInboundMessage): Promise<void> | undefined {
     if (msg.type === "voice.input.receipts.read.request") {
       return this.handleVoiceInputReceiptsRead(msg);
-    }
-    if (msg.type === "agent.queue.get_item_images.request") {
-      return this.handleAgentQueueGetItemImagesRequest(msg);
-    }
-    if ((AGENT_QUEUE_RESPONSE_TYPES as Record<string, string>)[msg.type]) {
-      return this.handleAgentQueueRequest(msg as AgentQueueRequestMessage);
     }
     return undefined;
   }
@@ -10525,12 +10491,9 @@ export class Session {
       return;
     }
     try {
+      const voicePrefix = `${msg.attachmentId}:`;
       const [queue, receipts] = await Promise.all([
-        this.agentQueueService?.listVoiceInputs(
-          resolved.agentId,
-          msg.attachmentId,
-          this.voiceOwner,
-        ),
+        this.agentMessages.list(resolved.agentId),
         this.messageReceipts.listForAttachment({
           agentId: resolved.agentId,
           attachmentId: msg.attachmentId,
@@ -10545,12 +10508,9 @@ export class Session {
           createdAt: string;
         }
       >();
-      for (const item of queue ?? []) {
-        const state =
-          item.deliveryState === "failed" || item.deliveryState === "uncertain"
-            ? "unknown"
-            : "queued";
-        byId.set(item.id, { messageId: item.id, state, createdAt: item.createdAt });
+      for (const item of queue.items) {
+        if (!item.id.startsWith(voicePrefix)) continue;
+        byId.set(item.id, { messageId: item.id, state: "queued", createdAt: item.enqueuedAt });
       }
       for (const receipt of receipts) {
         let state: "queued" | "submitted" | "removed" | "unknown" = "unknown";
@@ -10577,156 +10537,11 @@ export class Session {
     }
   }
 
-  /**
-   * Queue errors carry a machine-readable code on the response (`error` field)
-   * so clients can branch on revision conflicts without parsing prose.
-   */
-  private agentQueueErrorText(error: unknown): string {
-    if (error instanceof Error && "code" in error && typeof error.code === "string") {
-      return error.code;
-    }
-    return errorToFriendlyMessage(error);
-  }
-
-  private async handleAgentQueueRequest(msg: AgentQueueRequestMessage): Promise<void> {
-    const responseType = AGENT_QUEUE_RESPONSE_TYPES[msg.type];
-    const service = this.agentQueueService;
-    if (!service) {
-      this.emit({
-        type: responseType,
-        payload: {
-          requestId: msg.requestId,
-          agentId: msg.agentId,
-          queue: null,
-          error: "This daemon does not support the durable agent message queue.",
-        },
-      });
-      return;
-    }
-
-    const resolved = await this.resolveAgentIdentifier(msg.agentId);
-    if (!resolved.ok) {
-      this.emit({
-        type: responseType,
-        payload: {
-          requestId: msg.requestId,
-          agentId: msg.agentId,
-          queue: null,
-          error: resolved.error,
-        },
-      });
-      return;
-    }
-
-    const agentId = resolved.agentId;
-    try {
-      const queue = await this.applyAgentQueueRequest(service, agentId, msg);
-      this.emit({
-        type: responseType,
-        payload: { requestId: msg.requestId, agentId, queue, error: null },
-      });
-    } catch (error) {
-      this.sessionLogger.warn(
-        { err: error, agentId, type: msg.type },
-        "Agent queue request failed",
-      );
-      this.emit({
-        type: responseType,
-        payload: {
-          requestId: msg.requestId,
-          agentId,
-          queue: null,
-          error: this.agentQueueErrorText(error),
-        },
-      });
-    }
-  }
-
-  private applyAgentQueueRequest(
-    service: AgentQueueService,
-    agentId: string,
-    msg: AgentQueueRequestMessage,
-  ): Promise<AgentQueueSnapshot> {
-    switch (msg.type) {
-      case "agent.queue.enqueue.request":
-        return service.enqueue({
-          agentId,
-          itemId: msg.itemId,
-          text: msg.text,
-          intent: msg.intent,
-          images: msg.images,
-          attachments: msg.attachments,
-          composerAttachments: msg.composerAttachments,
-        });
-      case "agent.queue.update.request":
-        return service.update(agentId, msg.itemId, msg.expectedRevision, {
-          text: msg.text,
-          images: msg.images,
-          attachments: msg.attachments,
-          composerAttachments: msg.composerAttachments,
-        });
-      case "agent.queue.reorder.request":
-        return service.reorder(agentId, msg.itemIds, msg.expectedRevision);
-      case "agent.queue.delete.request":
-        return service.remove(agentId, msg.itemId, msg.expectedRevision);
-      case "agent.queue.retry.request":
-        return service.retry(agentId, msg.itemId, msg.expectedRevision);
-      case "agent.queue.send_now.request":
-        return service.sendNow(agentId, msg.itemId, msg.expectedRevision);
-      case "agent.queue.list.request":
-        return service.list(agentId);
-    }
-  }
-
-  private async handleAgentQueueGetItemImagesRequest(
-    msg: Extract<SessionInboundMessage, { type: "agent.queue.get_item_images.request" }>,
-  ): Promise<void> {
-    const emitError = (agentId: string, error: string) => {
-      this.emit({
-        type: "agent.queue.get_item_images.response",
-        payload: {
-          requestId: msg.requestId,
-          agentId,
-          itemId: msg.itemId,
-          images: [],
-          error,
-        },
-      });
-    };
-
-    const service = this.agentQueueService;
-    if (!service) {
-      emitError(msg.agentId, "This daemon does not support the durable agent message queue.");
-      return;
-    }
-    const resolved = await this.resolveAgentIdentifier(msg.agentId);
-    if (!resolved.ok) {
-      emitError(msg.agentId, resolved.error);
-      return;
-    }
-
-    try {
-      const images = await service.getItemImages(resolved.agentId, msg.itemId);
-      this.emit({
-        type: "agent.queue.get_item_images.response",
-        payload: {
-          requestId: msg.requestId,
-          agentId: resolved.agentId,
-          itemId: msg.itemId,
-          images,
-          error: null,
-        },
-      });
-    } catch (error) {
-      emitError(resolved.agentId, this.agentQueueErrorText(error));
-    }
-  }
-
   /** Admitted input counts as live: a queued follow-up must not read as "not found". */
   private async hasLiveOrQueuedAgent(agentId: string): Promise<boolean> {
     return (
       Boolean(this.agentManager.getAgent(agentId)) ||
-      Boolean((await this.agentQueueService?.list(agentId))?.items.length)
+      (await this.agentMessages.list(agentId)).items.length > 0
     );
   }
 
@@ -10806,7 +10621,7 @@ export class Session {
       }
 
       let result = await this.agentManager.waitForAgentEvent(agentId, {
-        signal,
+        signal: waitSignal,
         waitForActive: true,
       });
       let final = await this.getAgentPayloadById(agentId);
@@ -10927,23 +10742,6 @@ export class Session {
     if (shouldNotify) notified.add(subscription.owner.source);
   }
 
-  /**
-   * COMPAT(durableAgentQueue): fork addition. Only clients advertising the
-   * capability may receive the queue broadcast, so a client whose outbound
-   * union predates the fork never sees an event type it cannot parse.
-   */
-  private canDeliverEventToSource(
-    message: SessionOutboundMessage,
-    source: object | undefined,
-  ): boolean {
-    if (message.type !== "agent.queue.update") {
-      return true;
-    }
-    return source
-      ? this.supportsForSource(CLIENT_CAPS.durableAgentQueue, source)
-      : this.supports(CLIENT_CAPS.durableAgentQueue);
-  }
-
   private emitSubscribedEvent(message: SessionOutboundMessage, onlySource?: object): boolean {
     const event = sessionEventCategory(message);
     if (!event) return false;
@@ -10958,8 +10756,7 @@ export class Session {
             CLIENT_CAPS.workspaceSetupObservation,
             subscription.owner.source,
           )) ||
-        (onlySource && subscription.owner.source !== onlySource) ||
-        !this.canDeliverEventToSource(message, subscription.owner.source)
+        (onlySource && subscription.owner.source !== onlySource)
       )
         continue;
       this.emitEventToOwner(subscription, message, notified);
@@ -10982,19 +10779,13 @@ export class Session {
           (!onlySource || source === onlySource) &&
           !delivered.has(source) &&
           !this.delivery.isModern(source) &&
-          this.wantsEvent(event, source) &&
-          this.canDeliverEventToSource(message, source)
+          this.wantsEvent(event, source)
         )
           this.onMessageToSource(source, this.workspaceSetupMessageForClient(message, source));
       }
       return;
     }
-    if (
-      delivered.size === 0 &&
-      this.wantsEvent(event) &&
-      this.canDeliverEventToSource(message, undefined)
-    )
-      this.onMessage(message);
+    if (delivered.size === 0 && this.wantsEvent(event)) this.onMessage(message);
   }
 
   private emit(msg: SessionOutboundMessage): void {
@@ -11211,6 +11002,23 @@ function statusEventCategory(
       return null;
   }
 }
+
+/** Outbound types whose subscription category is the type itself. */
+const DIRECT_EVENT_CATEGORIES: ReadonlySet<string> = new Set([
+  "project.update",
+  "providers_snapshot_update",
+  "agent_attention_required",
+  "agent_permission_request",
+  "agent_permission_resolved",
+  "checkout_status_update",
+  "script_status_update",
+  "workspace_setup_progress",
+  "agent.provider_subagents.update",
+  "terminal_attention_required",
+  "activity_log",
+  "hub.execution.agent.update",
+  "hub.execution.agent.stream",
+]);
 
 function sessionEventCategory(message: SessionOutboundMessage): SessionEventSubscription | null {
   if (DIRECT_EVENT_CATEGORIES.has(message.type)) return message.type as SessionEventSubscription;

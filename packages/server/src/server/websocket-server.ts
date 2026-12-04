@@ -685,7 +685,18 @@ export class VoiceAssistantWebSocketServer {
   private dictation!: {
     finalTimeoutMs?: number;
   } | null;
-  private readonly voiceSpeakHandlers = new Map<string, VoiceSpeakHandler>();
+  private readonly voiceSpeakHandlers = new Map<
+    string,
+    {
+      principalId: string;
+      clientId: string;
+      attachmentId: string;
+      generation: string;
+      handler: VoiceSpeakHandler;
+      revoke: () => void;
+    }
+  >();
+  private readonly spokenTurns = new Map<string, string>();
   private readonly voiceCallerContexts = new Map<string, VoiceCallerContext>();
   private readonly workspaceSetupObservation = new WorkspaceSetupObservation();
   private readonly workspaceSetupRuntime: WorkspaceSetupRuntime;
@@ -1919,20 +1930,48 @@ export class VoiceAssistantWebSocketServer {
         turnDetection: () => this.speech?.resolveTurnDetection() ?? null,
       },
       voiceBridge: {
-        registerVoiceSpeakHandler: (agentId, handler) => {
-          if (this.voiceSpeakHandlers.has(agentId))
-            throw new Error("Voice mode is already active for this agent");
-          this.voiceSpeakHandlers.set(agentId, handler);
+        registerVoiceSpeakHandler: (agentId, attachmentId, handler, revoke) => {
+          const previous = this.voiceSpeakHandlers.get(agentId);
+          if (
+            previous &&
+            (previous.principalId !== options.principalId ||
+              previous.clientId !== options.clientId ||
+              previous.attachmentId !== attachmentId)
+          )
+            throw new Error("Voice mode is already active for this agent on another device");
+          const generation = randomUUID();
+          this.voiceSpeakHandlers.set(agentId, {
+            principalId: options.principalId,
+            clientId: options.clientId,
+            attachmentId,
+            generation,
+            handler,
+            revoke,
+          });
+          previous?.revoke();
+          return generation;
         },
-        unregisterVoiceSpeakHandler: (agentId) => {
-          this.voiceSpeakHandlers.delete(agentId);
+        unregisterVoiceSpeakHandler: (agentId, generation) => {
+          if (this.voiceSpeakHandlers.get(agentId)?.generation === generation) {
+            this.voiceSpeakHandlers.delete(agentId);
+          }
         },
-        registerVoiceCallerContext: (agentId, context) => {
-          this.voiceCallerContexts.set(agentId, context);
+        registerVoiceCallerContext: (agentId, generation, context) => {
+          if (this.voiceSpeakHandlers.get(agentId)?.generation === generation) {
+            this.voiceCallerContexts.set(agentId, context);
+          }
         },
-        unregisterVoiceCallerContext: (agentId) => {
-          this.voiceCallerContexts.delete(agentId);
+        unregisterVoiceCallerContext: (agentId, generation) => {
+          if (
+            !this.voiceSpeakHandlers.has(agentId) ||
+            this.voiceSpeakHandlers.get(agentId)?.generation === generation
+          ) {
+            this.voiceCallerContexts.delete(agentId);
+          }
         },
+        hasSpokenInTurn: (agentId, turnId) => this.spokenTurns.get(agentId) === turnId,
+        isCurrent: (agentId, generation) =>
+          this.voiceSpeakHandlers.get(agentId)?.generation === generation,
       },
       dictation:
         this.dictation || this.speech
@@ -2395,6 +2434,10 @@ export class VoiceAssistantWebSocketServer {
         ...(this.tunnelManager ? { tunnelProviders: true } : {}),
         // COMPAT(workspaceScriptTunnels): added in v0.19.0, remove gate after 2027-06-01.
         ...(this.tunnelManager ? { workspaceScriptTunnels: true } : {}),
+        // COMPAT(packageJsonScripts): added in fork v0.10.1, remove gate after 2027-04-01.
+        packageJsonScripts: true,
+        // COMPAT(checkoutBaseRefSet): added in fork v0.10.1, remove after 2027-09-30.
+        checkoutBaseRefSet: true,
         // COMPAT(usageReportUpdates): added in v0.18.2, remove gate after 2027-05-27.
         usageReportUpdates: true,
         // COMPAT(skillManagement): added in v0.4.0, remove gate after 2027-08-16.
@@ -2425,6 +2468,10 @@ export class VoiceAssistantWebSocketServer {
         agentTimelinePromptIndex: true,
         // COMPAT(agentHistorySearch): added in v0.3.0, remove gate after 2027-02-07.
         agentHistorySearch: true,
+        // COMPAT(durableVoiceInputV1): added in TM-04 on 2026-10-08. Keep
+        // the gate while stock peers are supported. This contract adapts source
+        // voiceConcurrentInput to durable message admission and receipt reconciliation.
+        durableVoiceInputV1: true,
         // COMPAT(checkoutRefresh): added in v0.1.86, remove gate after 2026-11-29.
         checkoutRefresh: true,
         // COMPAT(workspaceMultiplicity): added in v0.1.97, drop the gate when floor >= v0.1.97
@@ -2625,7 +2672,10 @@ export class VoiceAssistantWebSocketServer {
   }
 
   public resolveVoiceSpeakHandler(callerAgentId: string): VoiceSpeakHandler | null {
-    return this.voiceSpeakHandlers.get(callerAgentId) ?? null;
+    // Record actual tool invocation even while detached, so reconnect cannot read it twice.
+    const turnId = this.agentManager.getAgent(callerAgentId)?.activeForegroundTurnId;
+    if (turnId) this.spokenTurns.set(callerAgentId, turnId);
+    return this.voiceSpeakHandlers.get(callerAgentId)?.handler ?? null;
   }
 
   public resolveVoiceCallerContext(callerAgentId: string): VoiceCallerContext | null {

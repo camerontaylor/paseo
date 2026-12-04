@@ -61,10 +61,6 @@ export const CLIENT_CAPS = {
   // Sources without it never receive agent-level background agents in inclusive lists or
   // update subscriptions, because older apps auto-open a tab for every replicated root agent.
   backgroundAgents: "background_agents",
-  // COMPAT(durableAgentQueue): fork addition (TM-02). The daemon only mirrors
-  // `agent.queue.update` to clients that advertise this, so a client with a
-  // strict outbound union never receives the event.
-  durableAgentQueue: "durable_agent_queue",
   // COMPAT(durableVoiceInputV1): fork addition (TM-04). Gate for voice
   // attachment admission into the durable queue and the receipt-read RPC.
   // Keep the gate while stock peers are supported.

@@ -1106,12 +1106,16 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
           deps.engine.stop();
           deps.engine.clearQueue();
           activeSession?.adapter.setAssistantAudioPlaying(false);
-          if (activeSession) {
-            await disableVoice(activeSession.adapter, voiceTransport());
+          try {
+            if (activeSession) {
+              await disableVoice(activeSession.adapter, voiceTransport());
+            }
+          } finally {
+            // An unreachable daemon must not keep the microphone or the screen wake lock held.
+            await deps.engine.stopCapture().catch(() => undefined);
+            await deps.deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
           }
         } finally {
-          await deps.engine.stopCapture().catch(() => undefined);
-          await deps.deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
           if (state.generation === generation) {
             resetToDisabledState();
           }

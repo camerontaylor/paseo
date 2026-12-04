@@ -41,6 +41,10 @@ import {
   type UsageObservation,
   UsageSourceRegistry,
 } from "./usage-sources/index.js";
+import {
+  ACCOUNT_USAGE_SOURCES,
+  providerAccountUsageInputs,
+} from "./usage-sources/provider-accounts.js";
 import type { UsageReportEntry } from "@getpaseo/protocol/messages";
 
 const BUILTIN_PROVIDER_ID_SET: ReadonlySet<string> = new Set(BUILTIN_PROVIDER_IDS);
@@ -301,6 +305,11 @@ export class PluginService {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    // A configured provider's accounts are discovered from its own env, so editing or renaming one
+    // has to drop the account usage rows built from the old config.
+    this.configStore.onFieldChange("providers", () =>
+      this.usageSources.invalidateReports((id) => ACCOUNT_USAGE_SOURCES.has(id.split(":")[0]!)),
+    );
     const config = this.configStore.get();
     this.globalStartsBlocked = config.pluginsEnabled !== true;
     await this.builtinPlugins.load(async (plugin) => {
@@ -865,7 +874,16 @@ export class PluginService {
             );
             if (!Array.isArray(result))
               throw new Error(`Invalid usage discovery from ${source.id}`);
-            return result;
+            // Fork carry: configured provider accounts are extra logins the user added on
+            // top of a builtin source, so they are appended to its discovered accounts.
+            return scope.kind === "global" &&
+              this.builtinPluginIds.has(pluginId) &&
+              pluginId === `${source.id}-usage-source`
+              ? [
+                  ...result,
+                  ...providerAccountUsageInputs(source.id, this.configStore.get().providers),
+                ]
+              : result;
           },
           fetch: (input) => {
             return this.runtime.fetchUsage(pluginId, source.id, input);

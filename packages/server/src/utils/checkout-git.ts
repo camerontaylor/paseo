@@ -2685,7 +2685,7 @@ export async function getCheckoutPlacement(
   cwd: string,
   context?: CheckoutContext,
 ): Promise<CheckoutPlacement> {
-  const inspected = await inspectCheckoutContext(cwd, context);
+  const inspected = await inspectCheckoutContext(cwd, context, { includeAbsoluteGitDir: false });
   if (!inspected) return { isGit: false };
   const mainRepoRoot = await getMainRepoRootFromCommonDir(
     cwd,

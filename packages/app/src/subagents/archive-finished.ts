@@ -50,6 +50,7 @@ export function isFinishedSubagent(row: SubagentRow): boolean {
   if (row.kind === "provider") {
     return row.status === "completed" || row.status === "failed" || row.status === "canceled";
   }
+  return false;
 }
 
 function canArchiveManagedSubagent(

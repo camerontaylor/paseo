@@ -133,7 +133,7 @@ export class MessageReceipts {
             state: "completed",
           });
         }
-        await writeJsonFileAtomic(file, { ...receipt, state: "completed" });
+        return writeJsonFileAtomic(file, { ...receipt, state: "completed" });
       },
     );
     this.pending.set(key, result);

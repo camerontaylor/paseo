@@ -25,7 +25,6 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
-  readFileSync,
   rmSync,
   statSync,
   writeFileSync,

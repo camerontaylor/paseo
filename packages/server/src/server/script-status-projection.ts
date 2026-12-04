@@ -153,6 +153,7 @@ function buildOrphanRuntimePayload(
 
   return {
     scriptName: runtimeEntry.scriptName,
+    packageJson: runtimeEntry.packageJson,
     type: runtimeEntry.type,
     hostname: runtimeEntry.scriptName,
     port,
@@ -176,6 +177,13 @@ export function buildWorkspaceScriptPayloads(
 ): WorkspaceScriptPayload[] {
   const workspaceId = options.workspaceId;
   const scriptConfigs = getScriptConfigs(options.paseoConfig);
+  // COMPAT(packageJsonScripts): added in fork v0.10.1, remove gate after 2027-04-01.
+  // The list RPC parks discovered package.json scripts on the runtime store; a
+  // paseo.json entry of the same id wins because it is already in the map.
+  const packageScripts = options.runtimeStore.getPackageScripts(workspaceId);
+  for (const [scriptName, packageScript] of packageScripts) {
+    if (!scriptConfigs.has(scriptName)) scriptConfigs.set(scriptName, packageScript);
+  }
   const runtimeEntries = new Map(
     options.runtimeStore
       .listForWorkspace(workspaceId)
@@ -191,7 +199,10 @@ export function buildWorkspaceScriptPayloads(
 
   for (const [scriptName, config] of scriptConfigs.entries()) {
     const runtimeEntry = runtimeEntries.get(scriptName) ?? null;
-    payloads.push(buildConfiguredScriptPayload(scriptName, config, runtimeEntry, ctx));
+    const payload = buildConfiguredScriptPayload(scriptName, config, runtimeEntry, ctx);
+    const packageScript = packageScripts.get(scriptName);
+    if (packageScript === config) payload.packageJson = packageScript.packageJson;
+    payloads.push(payload);
   }
 
   for (const runtimeEntry of runtimeEntries.values()) {

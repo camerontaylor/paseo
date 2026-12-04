@@ -1983,18 +1983,6 @@ function WorkspaceScreenContent({
     ],
   );
 
-  const handleCopyFilePath = useCallback(
-    async (path: string) => {
-      if (!path) return;
-      try {
-        await Clipboard.setStringAsync(path);
-        toast.copied(t("workspace.tabs.toasts.filePathCopiedLabel"));
-      } catch {
-        toast.error(t("workspace.tabs.toasts.copyFailed"));
-      }
-    },
-    [toast, t],
-  );
   const fileActions = useWorkspaceFileActions({
     serverId: normalizedServerId,
     workspaceId: normalizedWorkspaceId,

@@ -16,6 +16,11 @@ import {
 import { allocateWorkspaceServicePort } from "./workspace-service-port-allocator.js";
 import type { WorkspaceScriptRuntimeStore } from "./workspace-script-runtime-store.js";
 import { closeServiceTunnel, type TunnelManager } from "./tunnels/index.js";
+import {
+  discoverPackageScripts,
+  packageScriptLabel,
+  type PackageScript,
+} from "./workspace-scripts/package-scripts.js";
 import type { ToolCallDetail } from "./agent/agent-sdk-types.js";
 import {
   assertNoServiceEnvNameCollisions,
@@ -494,6 +499,46 @@ async function acquireWorkspaceScriptTerminal(params: {
   return { terminal, reusableTerminal };
 }
 
+/**
+ * Resolves the script a start request names. A configured paseo.json entry wins;
+ * otherwise a discovered package.json script id is looked up, which is why
+ * package scripts are always addressed as `package.json:<path>:<name>`.
+ */
+async function resolveWorkspaceScript(params: {
+  repoRoot: string;
+  workspaceId: string;
+  scriptName: string;
+  runtimeStore: WorkspaceScriptRuntimeStore;
+  logger?: Logger;
+}) {
+  const { repoRoot, workspaceId, scriptName, runtimeStore, logger } = params;
+  const configResult = await readPaseoConfig(repoRoot);
+  if (!configResult.ok) {
+    throw paseoConfigParseError(configResult);
+  }
+  const scriptConfigs = getScriptConfigs(configResult.config);
+  let config = scriptConfigs.get(scriptName);
+  let packageScript: PackageScript | undefined;
+  // COMPAT(packageJsonScripts): added in fork v0.10.1, remove gate after 2027-04-01.
+  if (!config && scriptName.startsWith("package.json:")) {
+    const discovered = await discoverPackageScripts(repoRoot, logger);
+    runtimeStore.setPackageScripts(workspaceId, discovered);
+    packageScript = discovered.get(scriptName);
+    config = packageScript;
+  }
+  if (!config) {
+    throw new Error(`Script '${scriptName}' is not configured in paseo.json`);
+  }
+  return {
+    configResult,
+    scriptConfigs,
+    config,
+    packageJson: packageScript?.packageJson,
+    terminalName: packageScript ? packageScriptLabel(packageScript) : scriptName,
+    scriptCwd: packageScript?.cwd ?? repoRoot,
+  };
+}
+
 export async function spawnWorkspaceScript(
   options: SpawnWorkspaceScriptOptions,
 ): Promise<WorktreeScriptResult> {
@@ -510,15 +555,8 @@ export async function spawnWorkspaceScript(
     logger,
     onLifecycleChanged,
   } = options;
-  const configResult = await readPaseoConfig(repoRoot);
-  if (!configResult.ok) {
-    throw paseoConfigParseError(configResult);
-  }
-  const scriptConfigs = getScriptConfigs(configResult.config);
-  const config = scriptConfigs.get(scriptName);
-  if (!config) {
-    throw new Error(`Script '${scriptName}' is not configured in paseo.json`);
-  }
+  const { configResult, scriptConfigs, config, packageJson, terminalName, scriptCwd } =
+    await resolveWorkspaceScript({ repoRoot, workspaceId, scriptName, runtimeStore, logger });
 
   const serviceScript = isServiceScript(config);
   const scriptType = serviceScript ? "service" : "script";
@@ -554,9 +592,9 @@ export async function spawnWorkspaceScript(
       serviceScript,
       existingRuntimeEntry,
       terminalManager,
-      repoRoot,
+      repoRoot: scriptCwd,
       workspaceId,
-      scriptName,
+      scriptName: terminalName,
       command: config.command,
       env,
     });
@@ -565,6 +603,7 @@ export async function spawnWorkspaceScript(
       workspaceId,
       scriptName,
       type: scriptType,
+      packageJson,
       lifecycle: "running",
       terminalId: terminal.id,
       exitCode: null,
