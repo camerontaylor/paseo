@@ -776,7 +776,7 @@ test("Windows jobs skip the custom fork while upstream jobs remain eligible", ()
       }
     }
   }
-  assert.equal(windowsJobs.length, 4, "all Windows test and desktop build jobs are covered");
+  assert.equal(windowsJobs.length, 5, "all Windows test and desktop build jobs are covered");
 });
 
 test("fresh fork desktop releases finalize with macOS and Linux manifests", () => {

@@ -148,7 +148,7 @@ jobs:
   sdk-tests-windows:
     name: sdk-tests (windows-latest)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.sdk != 'false') }}
+    if: ${{ github.repository != 'camerontaylor/paseo' && !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.sdk != 'false') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
