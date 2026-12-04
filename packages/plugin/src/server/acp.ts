@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import type {
   ProviderCatalog,
+  ProviderCatalogOptions,
+  ProviderCatalogRefreshMode,
   ProviderCommand,
   ProviderConfigState,
   ProviderError,
@@ -18,6 +21,7 @@ interface RunAcpProviderBaseOptions {
   label: string;
   description?: string;
   icon?: string;
+  catalogRefresh?: ProviderCatalogRefreshMode;
   acpOptions?: AcpOptions;
   transformers?: readonly AcpTransformer[];
 }
@@ -251,6 +255,14 @@ export interface AcpTransformer {
   ): AcpToolCallSnapshot;
 }
 
+function buildDefaultAcpCatalogCacheKey(options: ProviderCatalogOptions): string {
+  if (!options.launch) return "acp:connector";
+  const env = Object.entries(options.launch.env).sort(([a], [b]) => a.localeCompare(b));
+  return createHash("sha256")
+    .update(JSON.stringify(["acp:global/1", options.launch.command, options.launch.args, env]))
+    .digest("hex");
+}
+
 export function runAcpProvider(options: RunAcpProviderOptions): ProviderRegistration {
   const hasCommand = options.command !== undefined;
   const hasConnector = options.connector !== undefined;
@@ -260,12 +272,23 @@ export function runAcpProvider(options: RunAcpProviderOptions): ProviderRegistra
   if (options.command && (options.command.length === 0 || options.command[0].trim().length === 0)) {
     throw new Error("ACP provider command must contain an executable");
   }
+  const workspaceOnlyCatalog = options.acpOptions?.workspaceOnlyCatalog === true;
   return {
     id: options.id,
     label: options.label,
     description: options.description,
     icon: options.icon,
     command: options.command,
+    catalogRefresh: options.catalogRefresh ?? "on_demand",
+    ...(workspaceOnlyCatalog
+      ? {}
+      : {
+          async getCatalogCacheKey(catalogOptions) {
+            return buildDefaultAcpCatalogCacheKey(catalogOptions);
+          },
+        }),
+    // Each command-based session spawns its own process, so it can run behind that session's wrap.
+    ...(hasCommand ? { launchWrap: true } : {}),
     // session/load reports the loaded session's configOptions.
     restoresSessionConfig: true,
     connect(request) {

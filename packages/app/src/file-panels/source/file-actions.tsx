@@ -39,7 +39,7 @@ export function FilePathActions({ path, workspaceId }: { path: string; workspace
     try {
       const copied = await Clipboard.setStringAsync(value);
       if (!copied) throw new Error("Clipboard write failed");
-      toast.copied(t("workspace.tabs.toasts.filePathCopiedLabel"));
+      toast.copied(t("workspace.fileActions.pathCopiedLabel"));
     } catch {
       dismissError.current = toast.show(t("workspace.tabs.toasts.copyFailed"), {
         variant: "error",

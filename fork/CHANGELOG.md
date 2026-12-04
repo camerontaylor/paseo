@@ -72,7 +72,53 @@ provider-account `identify` in the claude, codex and copilot usage plugins.
 **Dropped: the fork's per-message `skill` send option.** Upstream models skills
 as agent-profile selection plus prompt metadata, and the app no longer sends a
 skill with a prompt (the skill autocomplete inserts text). The wire field,
-`SendMessageOptions.skill`, and the daemon-side forwarding are removed.
+`SendMessageOptions.skill`, and the daemon-side forwarding are removed. The
+plugin SDK keeps `ProviderPrompt.skill`, because the jcode transformer sends it
+as `_meta.jcode.skill`.
+
+**Restored after the second CI round dropped or forgot them.** ACP:
+`sessionConfigSchema.wrap`; `runAcpProvider`'s `catalogRefresh`, workspace-only
+`getCatalogCacheKey` skip and `launchWrap`; the `session.detach` capability and
+input variant; the `session.pending_work` event schema. Usage: the daemon's
+`features.usageReportsStreaming` flag and the client's `response.reports`
+fallback, without which a client on this daemon validated no streamed reports
+and listed none. App tests: `test-stubs/lucide-react-native.ts` carries upstream's
+icon list plus the fork's five, because a stub missing `Laptop` failed every suite
+that renders a host badge.
+
+**Adopted upstream where the fork's own tests encoded the older behaviour.**
+Provider schemas are upstream's `.strip()` everywhere; the fork's `.strict()`
+conversion is gone and upstream's evolvability test enforces that. Workspace-only
+global discovery short-circuits with an empty catalog and zero spawns, so its
+fork test is replaced by upstream's. A catalog or listing request reuses the
+warm capability probe and the probe closes with the connection. A canceled turn
+carries no error. Session listing follows every recorded cursor and slices to the
+limit afterwards. The deferred-turn reply timer is reset by a completing tool
+only when a `keepsTurnOpen` predicate exists.
+
+**Fixed after the merge mixed two admission lanes.** Replacing an active prompt
+is not a user stop, so it no longer bumps the stop generation that drops parked
+prompts. `close()` closes the sessions before draining in-flight operations, so
+an admission waiting on an active prompt is released instead of hanging the
+close.
+
+**Deleted: the fork's configured-provider usage inputs.**
+`providerAccountUsageInputs` appended `provider.<id>` rows on top of a built-in
+source's own discovery, which now reports each configured provider's login
+itself; the append showed every provider account twice, so the helper and its
+test are gone.
+
+**Re-expressed: the jcode corpus elicitation case.** Paseo now advertises form
+elicitation, so the recorded corpus's scripted accept cannot be what Paseo
+answers. The replay harness plays the host instead: it answers each surfaced
+`session.permission` question with a decline and the test asserts the agent got
+`decline`, never the scripted accept.
+
+**Followed upstream's wording where the fork's test text had drifted.** The file
+viewer's copy action now reports `workspace.fileActions.pathCopiedLabel`
+("Path"), the key the adopted catalog carries, so its e2e expectations read
+"Copied Path". The artifact feed's offline state uses `defaultValue` instead of
+`||`, which never fired because a missing key renders as the key.
 
 Carries kept through the merge: the ACP prompt lane with shared/vendor turns,
 steering and detach; companion stream, artifacts, pins and Q&A; provider

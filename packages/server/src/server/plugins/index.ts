@@ -41,13 +41,11 @@ import {
   type UsageObservation,
   UsageSourceRegistry,
 } from "./usage-sources/index.js";
-import {
-  ACCOUNT_USAGE_SOURCES,
-  providerAccountUsageInputs,
-} from "./usage-sources/provider-accounts.js";
 import type { UsageReportEntry } from "@getpaseo/protocol/messages";
 
 const BUILTIN_PROVIDER_ID_SET: ReadonlySet<string> = new Set(BUILTIN_PROVIDER_IDS);
+/** Built-in sources a configured provider's accounts can also be discovered under. */
+const ACCOUNT_USAGE_SOURCES: ReadonlySet<string> = new Set(["claude", "codex", "copilot"]);
 
 interface PluginRuntimePort {
   sessionAttachments?: PluginRuntime["sessionAttachments"];
@@ -874,16 +872,7 @@ export class PluginService {
             );
             if (!Array.isArray(result))
               throw new Error(`Invalid usage discovery from ${source.id}`);
-            // Fork carry: configured provider accounts are extra logins the user added on
-            // top of a builtin source, so they are appended to its discovered accounts.
-            return scope.kind === "global" &&
-              this.builtinPluginIds.has(pluginId) &&
-              pluginId === `${source.id}-usage-source`
-              ? [
-                  ...result,
-                  ...providerAccountUsageInputs(source.id, this.configStore.get().providers),
-                ]
-              : result;
+            return result;
           },
           fetch: (input) => {
             return this.runtime.fetchUsage(pluginId, source.id, input);

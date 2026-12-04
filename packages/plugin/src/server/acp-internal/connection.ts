@@ -280,15 +280,15 @@ export async function createAcpProviderConnection(
         for (const controller of cancellable.values()) {
           controller.abort(new Error("ACP provider connection closed"));
         }
-        await Promise.all(inFlight);
         const active = [...sessions.values()];
         sessions.clear();
         await Promise.all([
           closingWarmProbe,
           ...active.map(({ runtime }) => runtime.closeSession()),
         ]);
-        // Closing the transports releases admissions waiting on active prompts. Operations that
-        // were still opening a session observe closed and close their own runtime.
+        // Closing the transports releases admissions waiting on active prompts, so the drain of
+        // in-flight operations runs after the sessions close. Operations that were still opening
+        // a session observe closed and close their own runtime.
         await Promise.all(inFlight);
         listeners.clear();
       })();
@@ -1523,7 +1523,7 @@ class AcpRuntime {
         // session/cancel so running background tools stay alive into the follow-up turn.
         this.finishDeferredTurn(active, { type: "complete", terminalizeTools: false });
       } else if (!this.sharedTurns) {
-        const result = await this.interrupt();
+        const result = await this.interrupt({ userStop: false });
         if (result.retired) {
           // Notify caller that the session closed before failing the replacement prompt.
           this.options.onRetired?.(result.error);
@@ -1641,13 +1641,15 @@ class AcpRuntime {
     });
   }
 
-  async interrupt(): Promise<InterruptResult> {
+  async interrupt(options: { userStop?: boolean } = {}): Promise<InterruptResult> {
     if (this.activeRetirement) return this.activeRetirement;
     if (this.activeInterrupt) return this.activeInterrupt;
-    // A prompt parked behind a vendor turn has not reached the agent, so a session-wide cancel
-    // would not stop it: drop every prompt admitted before the stop here instead.
-    this.stopGeneration += 1;
-    this.parkedAdmission?.cancel();
+    // Only a user stop drops prompts admitted before it. Replacing a foreground prompt with a
+    // newly submitted one is not a stop of the prompts queued behind it.
+    if (options.userStop !== false) {
+      this.stopGeneration += 1;
+      this.parkedAdmission?.cancel();
+    }
     const cancelled = this.vendorTurn;
     if (cancelled && !this.activePrompt && this.sessionPolicy.stopObservedTurns === false) {
       this.emit({
@@ -3248,9 +3250,13 @@ class AcpRuntime {
     }
     if (
       isOpenQualifying ||
+      // A `keepsTurnOpen` predicate decides for itself what still holds the turn. Without one,
+      // every qualifying tool holds it, so a tool that completes is finished work and must not
+      // revive a reply that already settled on its usage.
       (!isOpen &&
         this.toolKeepsTurnOpen(snapshot) &&
-        active.replyState === "settled_with_open_tools")
+        active.replyState === "settled_with_open_tools" &&
+        this.options.options.acpOptions?.deferTurnOnRunningTools?.keepsTurnOpen !== undefined)
     ) {
       active.replyState = "idle";
     }

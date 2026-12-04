@@ -7184,6 +7184,12 @@ export class DaemonClientCore {
             : null,
       });
       if (response.error !== null) throw new Error(response.error);
+      // COMPAT(usageReportsStreaming): added in v0.11.1, remove after 2027-04-08 once all hosts advertise usageReportsStreaming.
+      // beta.3 hosts send reports in the response; later hosts stream updates and send none.
+      if (response.reports !== undefined) {
+        if (reports.length === 0) response.reports.forEach((report) => onReport?.(report));
+        return { requestId, reports: response.reports };
+      }
       return { requestId, reports };
     } finally {
       active = false;
