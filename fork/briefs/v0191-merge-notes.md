@@ -109,6 +109,19 @@ drops a fork carry that has to be re-applied.
   `handleSendAgentMessage`), and `packages/server/src/server/agent-queue/` (still present,
   uncompiled against the new protocol).
 
+## First typecheck signal (d9a26704c)
+
+`npm run typecheck` reports 1332 errors and stops at `packages/cli`. Distribution by kind:
+`TS2339` (property does not exist) 447, `TS2305` (module has no exported member) 233,
+`TS7006` (implicit any parameter) 111, `TS2353` (unknown property in object literal) 95,
+`TS2322` (type mismatch) 88, `TS2307` (module not found) 78.
+
+The first errors are in the plugin workspaces (`antigravity-provider/server/provider.ts`:
+`turnEnd` transformer hook and `includeToolCall` option, `usage.ts` `refresh`), i.e. the plugin
+SDK surface the fork's providers use, followed by the queue-era protocol symbols removed from
+`packages/protocol/src/messages.ts`. Those two groups decide whether the queue retirement is a
+deletion or a port: the plugin errors are independent of that decision and can be fixed first.
+
 ## Next steps after the queue decision
 
 1. Reconcile the ledger: port the upstream additions listed under "took ours", and re-apply the
