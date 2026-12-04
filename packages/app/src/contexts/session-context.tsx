@@ -1,6 +1,7 @@
 import { useRef, ReactNode, useCallback, useEffect } from "react";
 import { Buffer } from "buffer";
 import { AppState } from "react-native";
+import { isNative } from "@/constants/platform";
 import { observeOpenWorkspaceAgentIds } from "@/stores/workspace-layout-store";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -11,22 +12,22 @@ import {
   createSetAgentInitializing,
   refreshAgentInitializationTimeout,
 } from "@/hooks/use-agent-initialization";
-import type { StreamItem } from "@/types/stream";
 import { planTimelineTailFetch } from "@/timeline/timeline-sync-plan";
 import { requestTimelineReplacement } from "@/timeline/timeline-replacement";
 import { type ViewedTimelineOwner } from "@/timeline/viewed-timeline-sync";
 import type { SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import { parseServerInfoStatusPayload } from "@getpaseo/protocol/messages";
-import { flushQueueOutboxForServer } from "@/stores/queue-outbox-store";
+import type { AgentAttentionNotificationPayload } from "@getpaseo/protocol/agent-attention-notification";
 import {
-  buildAgentAttentionNotificationPayload,
-  type AgentAttentionReason,
-  type AgentAttentionNotificationPayload,
-  type NotificationPermissionRequest,
-} from "@getpaseo/protocol/agent-attention-notification";
+  deliverAgentAttentionOsNotification,
+  deliverPluginOsNotification,
+  deliverTerminalAttentionOsNotification,
+  getCurrentNotificationPreferences,
+} from "./session-notifications";
 
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
+import { useHostFeature } from "@/runtime/host-features";
 import { getHostRuntimeStore, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 import { useVoiceAudioEngineOptional, useVoiceRuntimeOptional } from "@/contexts/voice-context";
 import type { AudioPlaybackSource } from "@/audio";
@@ -34,10 +35,9 @@ import {
   selectAgentTimelineState,
   toDaemonServerInfo,
   useSessionStore,
-  type SessionState,
 } from "@/stores/session-store";
 import { sendOsNotification } from "@/utils/os-notifications";
-import { getIsAppActivelyVisible, getIsAppVisible } from "@/utils/app-visibility";
+import { getIsAppVisible } from "@/utils/app-visibility";
 import {
   getInitKey,
   getInitDeferred,
@@ -99,71 +99,6 @@ function buildAudioPlaybackSource(chunks: BufferedAudioChunk[]): AudioPlaybackSo
   };
 }
 
-const findLatestAssistantMessageText = (items: StreamItem[]): string | null => {
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const item = items[i];
-    if (item.kind === "assistant_message") {
-      return item.text;
-    }
-  }
-  return null;
-};
-
-const getLatestPermissionRequest = (
-  session: SessionState | undefined,
-  agentId: string,
-): NotificationPermissionRequest | null => {
-  if (!session) {
-    return null;
-  }
-
-  let latest: NotificationPermissionRequest | null = null;
-  for (const pending of session.pendingPermissions.values()) {
-    if (pending.agentId === agentId) {
-      latest = pending.request;
-    }
-  }
-  if (latest) {
-    return latest;
-  }
-
-  const agentPending = session.agents.get(agentId)?.pendingPermissions;
-  if (agentPending && agentPending.length > 0) {
-    return agentPending[agentPending.length - 1] as NotificationPermissionRequest;
-  }
-
-  return null;
-};
-
-interface AgentAttentionNotificationInput {
-  notification?: AgentAttentionNotificationPayload;
-  reason: AgentAttentionReason;
-  serverId: string;
-  workspaceId: string | undefined;
-  agentId: string;
-  assistantMessage: string | null;
-  permissionRequest: NotificationPermissionRequest | null;
-}
-
-function resolveAgentAttentionNotification(
-  input: AgentAttentionNotificationInput,
-): AgentAttentionNotificationPayload | null {
-  if (input.notification) {
-    return input.notification.data.workspaceId ? input.notification : null;
-  }
-  if (!input.workspaceId) {
-    return null;
-  }
-  return buildAgentAttentionNotificationPayload({
-    reason: input.reason,
-    serverId: input.serverId,
-    workspaceId: input.workspaceId,
-    agentId: input.agentId,
-    assistantMessage: input.reason === "finished" ? input.assistantMessage : null,
-    permissionRequest: input.reason === "permission" ? input.permissionRequest : null,
-  });
-}
-
 function notifyVoiceAbortFailure(
   data: Extract<SessionOutboundMessage, { type: "activity_log" }>["payload"],
   notifyError: (message: string) => void,
@@ -203,6 +138,10 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
   const voiceAudioEngine = useVoiceAudioEngineOptional();
   const queryClient = useQueryClient();
   const isConnected = useHostRuntimeIsConnected(serverId);
+  // COMPAT(pluginNotifications): added in v0.18.0, remove gate after 2027-06-01.
+  const supportsPluginNotifications =
+    useHostFeature(serverId, "pluginNotifications") ||
+    client.getLastServerInfoMessage()?.features?.pluginNotifications === true;
   const toast = useToast();
 
   // Zustand store actions
@@ -252,7 +191,10 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
     focusedAgentId,
     focusedTerminalId,
   });
-  useEffect(() => startPushNotifications({ client, serverId }), [client, serverId]);
+  useEffect(
+    () => startPushNotifications({ client, serverId, queryClient }),
+    [client, queryClient, serverId],
+  );
 
   const notifyAgentAttention = useCallback(
     (params: {
@@ -261,84 +203,45 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
       timestamp: string;
       notification?: AgentAttentionNotificationPayload;
     }) => {
-      const appState = appStateRef.current;
-      const session = useSessionStore.getState().sessions[serverId];
-      const attentionFocusedAgentId = session?.focusedAgentId ?? null;
-      if (params.reason === "error") {
-        return;
-      }
-      const isActivelyVisible = getIsAppActivelyVisible(appState);
-      const isAwayFromAgent = !isActivelyVisible || attentionFocusedAgentId !== params.agentId;
-      if (!isAwayFromAgent) {
-        return;
-      }
-
-      const timestampMs = new Date(params.timestamp).getTime();
-      const lastNotified = attentionNotifiedRef.current.get(params.agentId);
-      if (lastNotified && lastNotified >= timestampMs) {
-        return;
-      }
-      attentionNotifiedRef.current.set(params.agentId, timestampMs);
-
-      const head = session?.agentStreamHead.get(params.agentId) ?? [];
-      const tail = session?.agentStreamTail.get(params.agentId) ?? [];
-      const assistantMessage =
-        findLatestAssistantMessageText(head) ?? findLatestAssistantMessageText(tail);
-      const permissionRequest = getLatestPermissionRequest(session, params.agentId);
-      const workspaceId = session?.agents?.get(params.agentId)?.workspaceId;
-
-      const notification = resolveAgentAttentionNotification({
-        notification: params.notification,
-        reason: params.reason,
+      deliverAgentAttentionOsNotification({
         serverId,
-        workspaceId,
-        agentId: params.agentId,
-        assistantMessage,
-        permissionRequest,
-      });
-      if (!notification) {
-        return;
-      }
-
-      void sendOsNotification({
-        title: notification.title,
-        body: notification.body,
-        data: notification.data,
+        params,
+        appState: appStateRef.current,
+        session: useSessionStore.getState().sessions[serverId],
+        attentionNotified: attentionNotifiedRef.current,
+        preferences: getCurrentNotificationPreferences(queryClient),
+        sendNotification: sendOsNotification,
       });
     },
-    [serverId],
+    [queryClient, serverId],
   );
 
   useEffect(() => {
     const unregister = voiceRuntime?.registerSession({
       serverId,
-      setVoiceMode: async (enabled, agentId, input) => {
+      setVoiceMode: async (enabled, agentId) => {
         if (!client) {
           throw new Error(t("common.errors.daemonUnavailable"));
         }
-        return client.setVoiceMode(enabled, agentId, input);
+        await client.setVoiceMode(enabled, agentId);
       },
-      sendVoiceAudioChunk: async (audioData, mimeType, transport) => {
+      sendVoiceAudioChunk: async (audioData, mimeType) => {
         if (!client) {
           throw new Error(t("common.errors.daemonUnavailable"));
         }
-        await client.sendVoiceAudioChunk(audioData, mimeType, false, transport);
+        await client.sendVoiceAudioChunk(audioData, mimeType);
       },
-      audioPlayed: async (chunkId, error, transport) => {
+      audioPlayed: async (chunkId) => {
         if (!client) {
           throw new Error(t("common.errors.daemonUnavailable"));
         }
-        await client.audioPlayed(chunkId, error, transport);
+        await client.audioPlayed(chunkId);
       },
-      readVoiceInputReceipts: async (input) => {
-        if (!client) throw new Error(t("common.errors.daemonUnavailable"));
-        return client.readVoiceInputReceipts(input);
-      },
-      abortRequest: async (transport) => {
+      abortRequest: async () => {
         if (!client) {
           throw new Error(t("common.errors.daemonUnavailable"));
         }
-        await client.abortRequest(transport);
+        await client.abortRequest();
       },
       setAssistantAudioPlaying: (isPlaying) => {
         setIsPlayingAudio(serverId, isPlaying);
@@ -350,44 +253,6 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
   useEffect(() => {
     voiceRuntime?.updateSessionConnection(serverId, isConnected);
   }, [isConnected, serverId, voiceRuntime]);
-
-  useEffect(() => {
-    if (!voiceRuntime) return;
-    const runtime = voiceRuntime;
-    let release = () => {};
-    let observing = false;
-    function synchronizeVoiceQueueObservation() {
-      const snapshot = runtime.getSnapshot();
-      const active =
-        snapshot.isVoiceMode &&
-        snapshot.activeServerId === serverId &&
-        useSessionStore.getState().sessions[serverId]?.serverInfo?.features?.durableVoiceInputV1 ===
-          true;
-      if (active === observing) return;
-      observing = active;
-      release();
-      if (!active) return;
-      const observation = client.observeEvents(["agent.queue.update"]);
-      const unsubscribe = observation.subscribe({
-        snapshot: () => {},
-        update: (message) => {
-          if (message.type === "agent.queue.update") {
-            runtime.onQueueChanged(serverId, message.payload.agentId);
-          }
-        },
-      });
-      release = () => {
-        unsubscribe();
-        void observation.release();
-      };
-    }
-    synchronizeVoiceQueueObservation();
-    const unsubscribe = voiceRuntime.subscribe(synchronizeVoiceQueueObservation);
-    return () => {
-      unsubscribe();
-      release();
-    };
-  }, [client, serverId, voiceRuntime]);
 
   // If the client drops mid-initialization, clear pending flags
   useEffect(() => {
@@ -428,6 +293,16 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
         console.warn("[Session] timeline replacement refresh failed", { serverId, error });
       });
     };
+    const onRewind = (message: SessionOutboundMessage) => {
+      if (message.type !== "agent.timeline.rewind") return;
+      const { agentId, epoch, seq, retireFromSeq } = message.payload;
+      sync.applyStreamEvent(agentId, {
+        event: { type: "rewind", retireFromSeq },
+        seq,
+        epoch,
+        timestamp: new Date(),
+      });
+    };
     const sync = getHostRuntimeStore().createViewedTimelineOwner(serverId, {
       canCheckFreshness: () =>
         client.getLastServerInfoMessage()?.features?.timelineFreshnessCheck === true,
@@ -438,6 +313,7 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
           update: (message) => {
             if (message.type === "agent_stream") onStream(message);
             else if (message.type === "agent.timeline.replacement") onReplacement(message);
+            else if (message.type === "agent.timeline.rewind") onRewind(message);
           },
         });
         return observation;
@@ -490,6 +366,8 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
     viewedTimelineSyncRef.current = sync;
     setViewedTimelineSync(serverId, sync);
     sync.setActive(getIsAppVisible(appStateRef.current));
+    // An online client replacement leaves isConnected unchanged, so seed each new owner.
+    sync.setConnected(client.getConnectionState().status === "connected");
     const stopObservingOpenChats = observeOpenWorkspaceAgentIds(serverId, (agentIds) =>
       sync.replaceOpenTabAgentIds(agentIds),
     );
@@ -517,9 +395,6 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
         "agent_permission_request",
         "agent_permission_resolved",
         "agent.provider_subagents.update",
-        // The client drops this one against a host that does not advertise
-        // features.durableAgentQueueV1, for the same reason.
-        "agent.queue.update",
         "checkout_status_update",
         "status.server_info",
       ],
@@ -554,14 +429,6 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
       },
     });
 
-    const unsubAgentQueueUpdate = client.on("agent.queue.update", (message) => {
-      if (message.type !== "agent.queue.update") return;
-      useSessionStore.getState().applyAgentQueueSnapshot(serverId, message.payload);
-    });
-
-    // The daemon drops threads on archive, reload, and history clear. Without this the row stays
-    // in the subagents track and its tab opens a thread nothing on the host still has.
-
     const unsubCheckoutStatusUpdate = onFeed("checkout_status_update", (message) => {
       if (message.type !== "checkout_status_update") return;
       applyCheckoutStatusUpdateFromEvent({ queryClient, serverId, message });
@@ -572,20 +439,6 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
       const serverInfo = parseServerInfoStatusPayload(message.payload);
       if (serverInfo) {
         updateSessionServerInfo(serverId, toDaemonServerInfo(serverInfo));
-        // COMPAT(durableAgentQueue): added in v0.11.0-beta.3+custom (TM-02/TM-03).
-        // Server info arrives on every (re)connect, which is exactly when an
-        // enqueue the daemon never acknowledged should be retried. Hosts without
-        // the flag keep the local queue path and their outbox entries wait; the
-        // local queue is in-memory and session-scoped, so nothing durable is
-        // implied about it either way.
-        if (serverInfo.features?.durableAgentQueueV1 === true) {
-          void flushQueueOutboxForServer({
-            serverId,
-            client,
-            applySnapshot: (snapshot) =>
-              useSessionStore.getState().applyAgentQueueSnapshot(serverId, snapshot),
-          });
-        }
         return;
       }
     });
@@ -703,18 +556,11 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
       if (message.type !== "transcription_result") return;
 
       const transcriptText = message.payload.text.trim();
-      voiceRuntime?.onTranscriptionResult(serverId, transcriptText, message.payload);
+      voiceRuntime?.onTranscriptionResult(serverId, transcriptText);
     });
 
     const unsubVoiceInputState = client.on("voice_input_state", (message) => {
       if (message.type !== "voice_input_state") return;
-      if (voiceRuntime && !voiceRuntime.acceptsVoiceTransport(serverId, message.payload)) return;
-      if (message.payload.error) {
-        voiceRuntime?.onInputError(serverId, message.payload.error);
-      }
-      if (message.payload.recognitionIssue) {
-        voiceRuntime?.onRecognitionIssue(serverId, message.payload.recognitionIssue);
-      }
       voiceRuntime?.onServerSpeechStateChanged(serverId, message.payload.isSpeaking);
     });
 
@@ -722,20 +568,11 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
       if (message.type !== "terminal_attention_required") {
         return;
       }
-      if (!message.payload.shouldNotify) {
-        return;
-      }
-      void sendOsNotification({
-        title: message.payload.title,
-        body: message.payload.body,
-        // serverId + workspaceId + terminalId route a tap to the terminal tab; cwd is
-        // carried as a fallback identifier when the daemon resolved no workspace.
-        data: {
-          serverId: message.payload.serverId ?? serverId,
-          terminalId: message.payload.terminalId,
-          cwd: message.payload.cwd,
-          ...(message.payload.workspaceId ? { workspaceId: message.payload.workspaceId } : {}),
-        },
+      deliverTerminalAttentionOsNotification({
+        serverId,
+        payload: message.payload,
+        preferences: getCurrentNotificationPreferences(queryClient),
+        sendNotification: sendOsNotification,
       });
     });
 
@@ -744,7 +581,6 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
         .release()
         .catch((error) => console.warn("[Session] Failed to release feeds", error));
       unsubProviderSubagentUpdate();
-      unsubAgentQueueUpdate();
       unsubAgentAttention();
       unsubCheckoutStatusUpdate();
       unsubStatus();
@@ -773,6 +609,41 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
     voiceRuntime,
     voiceAudioEngine,
   ]);
+
+  useEffect(() => {
+    // Native apps receive plugin alerts via remote push only (`sendOsNotification` is a no-op
+    // on native). Subscribing on native would mark the phone as the active in-app recipient and
+    // suppress its own Expo push without rendering anything in-app.
+    // COMPAT(pluginNotifications): added in v0.18.0, remove gate after 2027-06-01.
+    if (isNative || !supportsPluginNotifications) {
+      return;
+    }
+    const pluginNotificationsFeed = client.observeEvents(["plugin.notification"], {
+      notifications: true,
+    });
+    const unsubPluginNotification = pluginNotificationsFeed.subscribe({
+      snapshot: () => {},
+      update: (message) => {
+        if (message.type !== "plugin.notification") {
+          return;
+        }
+        deliverPluginOsNotification({
+          serverId,
+          payload: message.payload,
+          preferences: getCurrentNotificationPreferences(queryClient),
+          sendNotification: sendOsNotification,
+        });
+      },
+    });
+    return () => {
+      unsubPluginNotification();
+      void pluginNotificationsFeed
+        .release()
+        .catch((error) =>
+          console.warn("[Session] Failed to release plugin notifications feed", error),
+        );
+    };
+  }, [client, queryClient, serverId, supportsPluginNotifications]);
 
   const _cancelAgentRun = useCallback(
     (agentId: string) => {

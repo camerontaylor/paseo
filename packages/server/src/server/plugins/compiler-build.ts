@@ -3,7 +3,6 @@ import { readPluginManifest } from "./manifest.js";
 import { assertPluginCompatibility } from "@getpaseo/protocol/plugin-requirements";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isBuiltin } from "node:module";
-import { pluginSdkEntry } from "@getpaseo/plugin";
 import path from "node:path";
 import { createPluginImportReader, type PluginImportKind } from "./compiler-imports.js";
 import type { Metafile, OnResolveResult, Plugin } from "esbuild";
@@ -37,13 +36,19 @@ function containsPath(directory: string, filePath: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-// Node's ambient declarations may describe builtins newer than the host runtime.
+// @types/node can declare builtins newer than the host Node (node:stream/iter on Node 24).
 function isNodeSpecifier(specifier: string): boolean {
   return isBuiltin(specifier) || specifier.startsWith("node:") || specifier === "@types/node";
 }
 
-function declaredPackage(specifier: string, kind: PluginImportKind, typeOnly: boolean): string {
+function declaredPackage(input: {
+  specifier: string;
+  kind: PluginImportKind;
+  typeOnly: boolean;
+}): string {
+  const { specifier, kind, typeOnly } = input;
   if (kind === "type-reference") return `@types/${specifier.replace(/^@/, "").replace("/", "__")}`;
+  // Declarations load Node's ambient types with `import "node"`.
   if (typeOnly && specifier === "node") return "@types/node";
   return specifier;
 }
@@ -192,7 +197,7 @@ function createRuntimeBoundaryPlugin(target: PluginBuildTarget, pluginDirectory:
         if (checked.has(key) || !/\.[cm]?[jt]sx?$/.test(file)) return null;
         checked.add(key);
         for (const { specifier, kind, typeOnly } of imports.read(file)) {
-          const packageSpecifier = declaredPackage(specifier, kind, typeOnly);
+          const packageSpecifier = declaredPackage({ specifier, kind, typeOnly });
           const error =
             runtimeSpecifierError(specifier, owner, file) ??
             runtimeSpecifierError(packageSpecifier, owner, file) ??
@@ -259,17 +264,18 @@ function wrapCommonJsBundle(code: string): string {
   return `(function(require) {\nconst module = { exports: {} };\nconst exports = module.exports;\n${code}\nreturn module.exports;\n})`;
 }
 
-function makeHermesInteropEager(code: string): string {
-  // Hermes evaluates esbuild's lazy CommonJS interop getters from a string with
+function fixHermesInteropLoopBinding(code: string): string {
+  // Hermes evaluates esbuild's CommonJS interop getters from a string with
   // the final loop binding, so every named import can resolve to the last export.
-  // Plugin bundles execute once and do not need live bindings from host modules.
-  return code.replaceAll("get: () => from[key]", "value: from[key]");
+  // Bind each key in its own closure while keeping host module getters lazy so
+  // enumerating a host namespace (such as react-native) never triggers unrelated getters.
+  return code.replaceAll("get: () => from[key]", "get: ((k) => () => from[k])(key)");
 }
 
 async function minifyClientBundle(code: string): Promise<string> {
   const { transform } = loadEsbuild();
-  // Minify after the eager replace. Whitespace minify rewrites the getter this
-  // replace matches, and identifier minify can delete the helper entirely.
+  // Minify after the loop-binding rewrite. Whitespace minify rewrites the getter
+  // this replace matches, and identifier minify can delete the helper entirely.
   const result = await transform(code, {
     minifyWhitespace: true,
     minifySyntax: true,
@@ -288,16 +294,16 @@ function runtimeSpecifierError(
   importer: string,
 ): OnResolveResult | null {
   let kind: string | null = null;
-  if (pluginSdkEntry(specifier) === "/client/host") kind = "host-private";
+  if (specifier === "@getpaseo/plugin/client/host") kind = "host-private";
   else if (
-    (pluginSdkEntry(specifier) !== null ||
+    (specifier === "@getpaseo/plugin" ||
+      specifier.startsWith("@getpaseo/plugin/") ||
       specifier === "@paseo/plugin" ||
       specifier.startsWith("@paseo/plugin/")) &&
     !(PLUGIN_SDK_SPECIFIERS as readonly string[]).includes(specifier)
   )
     kind = "Unknown SDK";
-  else if (target !== "server" && (isNodeSpecifier(specifier) || specifier === "@types/node"))
-    kind = "Node";
+  else if (target !== "server" && isNodeSpecifier(specifier)) kind = "Node";
   else if (target !== "server" && isPluginServerOnlySdkSpecifier(specifier)) kind = "server-only";
   else if (
     target !== "client" &&
@@ -320,7 +326,7 @@ function runtimeSpecifierError(
 
 function checkSharedDependencies(inputs: Metafile["inputs"], pluginDirectory: string): void {
   function inputLocation(file: string): PluginModuleLocation | null {
-    const absolutePath = path.resolve(file);
+    const absolutePath = path.resolve(pluginDirectory, file);
     // Metafile keys must stay unchanged for graph traversal. Only filesystem
     // inputs have canonical paths; data URLs and external specifiers do not.
     return directoryTarget(
@@ -357,6 +363,8 @@ async function compileTarget(entryPath: string, target: PluginBuildTarget): Prom
   // when resolving type references, while the JS realpath implementation retains them.
   const pluginDirectory = realpathSync.native(path.dirname(entryPath));
   const result = await build({
+    // Keep esbuild's resolver independent of the daemon's launch directory.
+    absWorkingDir: pluginDirectory,
     entryPoints: [realpathSync.native(entryPath)],
     bundle: true,
     format: "cjs",
@@ -392,9 +400,9 @@ async function compileTarget(entryPath: string, target: PluginBuildTarget): Prom
   checkSharedDependencies(result.metafile.inputs, pluginDirectory);
   const output = result.outputFiles[0]?.text;
   if (!output) throw new Error(`Plugin ${target} compilation produced no output`);
-  const eager = makeHermesInteropEager(output);
-  let prepared = eager;
-  if (target === "client") prepared = await minifyClientBundle(eager);
+  const hermesSafe = fixHermesInteropLoopBinding(output);
+  let prepared = hermesSafe;
+  if (target === "client") prepared = await minifyClientBundle(hermesSafe);
   return wrapCommonJsBundle(prepared);
 }
 

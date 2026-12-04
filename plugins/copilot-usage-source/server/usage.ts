@@ -8,9 +8,11 @@ import {
   windowFromUsedPct,
   type UsageWindow,
   type UsageAccount,
+  type UsageScope,
   type UsageReport,
   type UsageDetail,
 } from "@getpaseo/plugin/server/usage";
+import { extractGithubComOAuthToken } from "./hosts-yml.js";
 
 const ApiOptionalStringSchema = z.preprocess(
   (value) => (value == null ? undefined : value),
@@ -26,8 +28,8 @@ const CopilotUsageResponseSchema = z.object({
       premium_interactions: z
         .object({
           entitlement: z.number().nonnegative().nullish(),
-          remaining: z.number().nonnegative().nullish(),
-          percent_remaining: z.number().min(0).max(100).nullish(),
+          remaining: z.number().nullish(),
+          percent_remaining: z.number().nullish(),
           unlimited: z.boolean().optional(),
         })
         .nullish(),
@@ -35,64 +37,62 @@ const CopilotUsageResponseSchema = z.object({
     .nullish(),
 });
 
-type RoutedInput = Extract<UsageInput, { store: string }>;
-
-async function readToken(input: RoutedInput): Promise<string | undefined> {
+async function readToken(input: UsageInput): Promise<string | undefined> {
   if (input.store === "env") return process.env[input.locator];
   try {
     const raw = await fs.readFile(input.locator, "utf8");
-    return raw.match(/oauth_token:\s*["']?([a-zA-Z0-9_-]+)["']?/)?.[1];
+    return extractGithubComOAuthToken(raw);
   } catch {
     return undefined;
   }
 }
 
-export async function discover(): Promise<UsageAccount[]> {
-  const candidates: RoutedInput[] = ["COPILOT_TOKEN", "GITHUB_TOKEN", "GITHUB_PAT"].map(
-    (locator) => ({ store: "env", locator }),
-  );
-  if (process.env.APPDATA)
+const OPENCODE_COPILOT_PROVIDERS = new Set(["github-copilot", "github-copilot-enterprise"]);
+
+async function discoverFromEnv(
+  env: NodeJS.ProcessEnv,
+  { matchHostEnv = false }: { matchHostEnv?: boolean } = {},
+): Promise<UsageAccount[]> {
+  const candidates: UsageInput[] = [];
+  for (const locator of ["COPILOT_TOKEN", "GITHUB_TOKEN", "GITHUB_PAT"]) {
+    const value = env[locator];
+    if (value && (!matchHostEnv || value === process.env[locator])) {
+      candidates.push({ store: "env", locator });
+    }
+  }
+  // File store reflects the host GitHub CLI login (matching Host -> Usage).
+  const home = matchHostEnv ? env.HOME || env.USERPROFILE || homedir() : homedir();
+  if (env.APPDATA)
     candidates.push({
       store: "file",
-      locator: join(process.env.APPDATA, "GitHub CLI", "hosts.yml"),
+      locator: join(env.APPDATA, "GitHub CLI", "hosts.yml"),
     });
-  candidates.push({ store: "file", locator: join(homedir(), ".config", "gh", "hosts.yml") });
+  candidates.push({ store: "file", locator: join(home, ".config", "gh", "hosts.yml") });
   for (const input of candidates) if (await readToken(input)) return [{ key: "default", input }];
   return [];
 }
 
-async function readDefaultToken(): Promise<string | undefined> {
-  for (const locator of ["COPILOT_TOKEN", "GITHUB_TOKEN", "GITHUB_PAT"]) {
-    const token = process.env[locator];
-    if (token) return token;
-  }
-  const paths = [
-    ...(process.env.APPDATA ? [join(process.env.APPDATA, "GitHub CLI", "hosts.yml")] : []),
-    join(homedir(), ".config", "gh", "hosts.yml"),
-  ];
-  for (const locator of paths) {
-    const token = await readToken({ store: "file", locator });
-    if (token) return token;
-  }
-  return undefined;
+export async function discover(): Promise<UsageAccount[]> {
+  return discoverFromEnv(process.env);
+}
+
+export async function discoverSession(
+  scope: Extract<UsageScope, { kind: "session" }>,
+): Promise<UsageAccount[]> {
+  const modelProvider = scope.model?.includes("/") ? scope.model.split("/", 1)[0] : undefined;
+  const matches =
+    scope.provider === "copilot" ||
+    (scope.provider === "opencode" && OPENCODE_COPILOT_PROVIDERS.has(modelProvider ?? ""));
+  if (!matches) return [];
+  return discoverFromEnv(scope.env, { matchHostEnv: true });
 }
 
 export async function fetchUsage(
   input: UsageInput,
   fetchApi: typeof fetch = fetch,
 ): Promise<UsageReport> {
-  let token: string | undefined;
-  if ("providerId" in input) token = input.accessToken;
-  else if ("store" in input) token = await readToken(input);
-  else token = await readDefaultToken();
-  if (!token) {
-    if ("providerId" in input)
-      return unavailable({
-        kind: "no_quota",
-        detail: "No Copilot token is configured for this provider account.",
-      });
-    throw new Error("Copilot login store no longer exists");
-  }
+  const token = await readToken(input);
+  if (!token) throw new Error("Copilot login store no longer exists");
 
   const res = await fetchApi("https://api.github.com/copilot_internal/user", {
     signal: AbortSignal.timeout(15_000),
@@ -123,7 +123,7 @@ export async function fetchUsage(
         windowFromUsedPct({
           id: "premium_interactions",
           label: "Premium requests",
-          utilizationPct: 100 - premium.percent_remaining,
+          utilizationPct: Math.max(0, Math.min(100, 100 - premium.percent_remaining)),
           resetsAt: resp.quota_reset_date_utc || resp.quota_reset_date,
         }),
       );
@@ -132,7 +132,7 @@ export async function fetchUsage(
       details.push({
         id: "premium_remaining",
         label: "Premium requests remaining",
-        value: `${premium.remaining} / ${premium.entitlement}`,
+        value: `${Math.max(0, premium.remaining)} / ${premium.entitlement}`,
       });
     }
   }
@@ -144,13 +144,4 @@ export async function fetchUsage(
     balances: [],
     details,
   };
-}
-
-export async function identify(input: UsageInput | Record<string, never> = {}) {
-  if ("providerId" in input) return { key: `provider.${input.providerId}`, label: input.label };
-  const token =
-    "store" in input
-      ? await readToken({ store: input.store, locator: input.locator })
-      : await readDefaultToken();
-  return token ? { key: "default" } : null;
 }

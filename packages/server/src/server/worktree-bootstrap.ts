@@ -1,7 +1,6 @@
-import { discoverPackageScripts, packageScriptLabel } from "./workspace-scripts/package-scripts.js";
 import type { Logger } from "pino";
 import type { TerminalManager } from "../terminal/terminal-manager.js";
-import type { ClientMessage, TerminalSession } from "../terminal/terminal.js";
+import type { TerminalSession } from "../terminal/terminal.js";
 import {
   getScriptConfigs,
   getWorktreeTerminalSpecs,
@@ -14,9 +13,9 @@ import {
   type WorktreeSetupCommandResult,
   type WorktreeRuntimeEnv,
 } from "../utils/worktree.js";
-import type { ServiceProxySubsystem } from "./service-proxy.js";
 import { allocateWorkspaceServicePort } from "./workspace-service-port-allocator.js";
 import type { WorkspaceScriptRuntimeStore } from "./workspace-script-runtime-store.js";
+import { closeServiceTunnel, type TunnelManager } from "./tunnels/index.js";
 import type { ToolCallDetail } from "./agent/agent-sdk-types.js";
 import {
   assertNoServiceEnvNameCollisions,
@@ -328,6 +327,7 @@ export async function runWorktreeAutoTerminals(options: {
     (await getWorktreeTerminalSpecs(options.workspaceCwd)).map(async (spec) => {
       try {
         const terminal = await terminalManager.createTerminal({
+          origin: { source: "worktree", input: spec.command },
           cwd: options.workspaceCwd,
           name: spec.name,
           env: options.runtimeEnv,
@@ -351,7 +351,6 @@ export async function runWorktreeAutoTerminals(options: {
 
 export interface WorktreeScriptResult {
   scriptName: string;
-  hostname: string | null;
   port: number | null;
   terminalId: string;
 }
@@ -359,39 +358,31 @@ export interface WorktreeScriptResult {
 export interface SpawnWorkspaceScriptOptions {
   repoRoot: string;
   workspaceId: string;
-  projectSlug: string;
   branchName: string | null;
   scriptName: string;
-  daemonPort?: number | null;
   daemonListenHost?: string | null;
-  serviceProxyPublicBaseUrl?: string | null;
-  serviceProxy: ServiceProxySubsystem;
   runtimeStore: WorkspaceScriptRuntimeStore;
   terminalManager: TerminalManager;
+  tunnelManager?: Pick<TunnelManager, "close"> | null;
   globalServicePorts?: PaseoServicePortAllocation;
   logger?: Logger;
   onLifecycleChanged?: () => void;
 }
 
 interface ServiceScriptSetupResult {
-  hostname: string;
   port: number;
   env: Record<string, string>;
 }
 
-async function setupServiceScriptRoute(params: {
+async function setupServiceScript(params: {
   repoRoot: string;
   scriptConfigs: ReturnType<typeof getScriptConfigs>;
   config: { port?: number };
   scriptName: string;
-  projectSlug: string;
   branchName: string | null;
   workspaceId: string;
-  daemonPort: number | null | undefined;
   daemonListenHost: string | null | undefined;
-  serviceProxyPublicBaseUrl: string | null | undefined;
   existingRuntimeEntry: ReturnType<WorkspaceScriptRuntimeStore["get"]>;
-  serviceProxy: ServiceProxySubsystem;
   servicePortAllocation: PaseoServicePortAllocation | undefined;
 }): Promise<ServiceScriptSetupResult> {
   const {
@@ -399,14 +390,10 @@ async function setupServiceScriptRoute(params: {
     repoRoot,
     config,
     scriptName,
-    projectSlug,
     branchName,
     workspaceId,
-    daemonPort,
     daemonListenHost,
-    serviceProxyPublicBaseUrl,
     existingRuntimeEntry,
-    serviceProxy,
     servicePortAllocation,
   } = params;
 
@@ -463,23 +450,11 @@ async function setupServiceScriptRoute(params: {
 
   const env = buildWorkspaceServiceEnv({
     scriptName,
-    projectSlug,
-    branchName,
-    daemonPort,
     daemonListenHost,
-    serviceProxyPublicBaseUrl,
     peers,
   });
 
-  const registeredRoute = serviceProxy.registerWorkspaceService({
-    port,
-    workspaceId,
-    projectSlug,
-    branchName,
-    scriptName,
-    publicBaseUrl: serviceProxyPublicBaseUrl ?? null,
-  });
-  return { hostname: registeredRoute.hostname, port, env };
+  return { port, env };
 }
 
 async function acquireWorkspaceScriptTerminal(params: {
@@ -489,6 +464,7 @@ async function acquireWorkspaceScriptTerminal(params: {
   repoRoot: string;
   workspaceId: string;
   scriptName: string;
+  command: string;
   env: Record<string, string> | undefined;
 }): Promise<{ terminal: TerminalSession; reusableTerminal: TerminalSession | null }> {
   const {
@@ -498,18 +474,17 @@ async function acquireWorkspaceScriptTerminal(params: {
     repoRoot,
     workspaceId,
     scriptName,
+    command,
     env,
   } = params;
   let reusableTerminal: TerminalSession | null = null;
   if (!serviceScript && existingRuntimeEntry?.terminalId) {
     reusableTerminal = terminalManager.getTerminal(existingRuntimeEntry.terminalId) ?? null;
-    // A previous-version worker keeps its existing terminals alive while draining. New
-    // managed commands belong to a current worker; never send it an unknown message.
-    if (reusableTerminal?.supportsCommandDispatch === false) reusableTerminal = null;
   }
   const terminal =
     reusableTerminal ??
     (await terminalManager.createTerminal({
+      origin: { source: "script", input: command },
       cwd: repoRoot,
       workspaceId,
       name: scriptName,
@@ -519,85 +494,36 @@ async function acquireWorkspaceScriptTerminal(params: {
   return { terminal, reusableTerminal };
 }
 
-async function resolveWorkspaceScript({
-  repoRoot,
-  workspaceId,
-  scriptName,
-  runtimeStore,
-  logger,
-}: Pick<
-  SpawnWorkspaceScriptOptions,
-  "repoRoot" | "workspaceId" | "scriptName" | "runtimeStore" | "logger"
->) {
-  const configResult = await readPaseoConfig(repoRoot);
-  if (!configResult.ok) {
-    throw paseoConfigParseError(configResult);
-  }
-  const scriptConfigs = getScriptConfigs(configResult.config);
-  let config = scriptConfigs.get(scriptName);
-  let packageScript;
-  if (!config && scriptName.startsWith("package.json:")) {
-    const discovered = await discoverPackageScripts(repoRoot, logger);
-    runtimeStore.setPackageScripts(workspaceId, discovered);
-    packageScript = discovered.get(scriptName);
-    config = packageScript;
-  }
-  if (!config) {
-    throw new Error(`Script '${scriptName}' is not configured`);
-  }
-  const packageJson = packageScript?.packageJson;
-  const terminalName = packageScript ? packageScriptLabel(packageScript) : scriptName;
-  const scriptCwd = packageScript ? packageScript.cwd : repoRoot;
-
-  const dispatch: Extract<ClientMessage, { type: "command" }> = {
-    type: "command",
-    command: config.command,
-    completion: !isServiceScript(config),
-  };
-  if (packageScript) {
-    dispatch.command = packageScript.executable;
-    dispatch.args = ["run", packageScript.packageJson.script];
-    dispatch.cwd = packageScript.cwd;
-  }
-  return {
-    configResult,
-    scriptConfigs,
-    config,
-    packageJson,
-    terminalName,
-    scriptCwd,
-    dispatch,
-  };
-}
-
 export async function spawnWorkspaceScript(
   options: SpawnWorkspaceScriptOptions,
 ): Promise<WorktreeScriptResult> {
   const {
     repoRoot,
     workspaceId,
-    projectSlug,
     branchName,
     scriptName,
-    daemonPort,
     daemonListenHost,
-    serviceProxyPublicBaseUrl,
-    serviceProxy,
     runtimeStore,
     terminalManager,
+    tunnelManager,
     globalServicePorts,
     logger,
     onLifecycleChanged,
   } = options;
-  const { configResult, scriptConfigs, config, packageJson, terminalName, scriptCwd, dispatch } =
-    await resolveWorkspaceScript({ repoRoot, workspaceId, scriptName, runtimeStore, logger });
+  const configResult = await readPaseoConfig(repoRoot);
+  if (!configResult.ok) {
+    throw paseoConfigParseError(configResult);
+  }
+  const scriptConfigs = getScriptConfigs(configResult.config);
+  const config = scriptConfigs.get(scriptName);
+  if (!config) {
+    throw new Error(`Script '${scriptName}' is not configured in paseo.json`);
+  }
 
   const serviceScript = isServiceScript(config);
   const scriptType = serviceScript ? "service" : "script";
-  let hostname: string | null = null;
   let port: number | null = null;
   let runtimeRegistered = false;
-  let routeRegistered = false;
   let disposeLifecycleListeners: (() => void) | null = null;
 
   try {
@@ -608,34 +534,30 @@ export async function spawnWorkspaceScript(
     const existingRuntimeEntry = runtimeStore.get({ workspaceId, scriptName });
     let env: Record<string, string> | undefined;
     if (serviceScript) {
-      const serviceSetup = await setupServiceScriptRoute({
+      await closeServiceTunnel(tunnelManager, workspaceId, scriptName);
+      const serviceSetup = await setupServiceScript({
         repoRoot,
         scriptConfigs,
         config,
         scriptName,
-        projectSlug,
         branchName,
         workspaceId,
-        daemonPort,
         daemonListenHost,
-        serviceProxyPublicBaseUrl,
         existingRuntimeEntry,
-        serviceProxy,
         servicePortAllocation: configResult.config?.worktree?.servicePorts ?? globalServicePorts,
       });
-      hostname = serviceSetup.hostname;
       port = serviceSetup.port;
       env = serviceSetup.env;
-      routeRegistered = true;
     }
 
     const { terminal, reusableTerminal } = await acquireWorkspaceScriptTerminal({
       serviceScript,
       existingRuntimeEntry,
       terminalManager,
-      repoRoot: scriptCwd,
+      repoRoot,
       workspaceId,
-      scriptName: terminalName,
+      scriptName,
+      command: config.command,
       env,
     });
 
@@ -643,60 +565,58 @@ export async function spawnWorkspaceScript(
       workspaceId,
       scriptName,
       type: scriptType,
-      packageJson,
       lifecycle: "running",
       terminalId: terminal.id,
       exitCode: null,
+      port,
     });
     runtimeRegistered = true;
 
-    function isCurrentRuntimeRunning(): boolean {
+    const stopRuntimeIfCurrent = (input: { exitCode: number | null; closeTunnel: boolean }) => {
       const current = runtimeStore.get({ workspaceId, scriptName });
-      return current?.terminalId === terminal.id && current.lifecycle === "running";
-    }
-
-    const stopRuntimeIfCurrent = (input: { exitCode: number | null; removeRoute: boolean }) => {
-      if (!isCurrentRuntimeRunning()) {
-        return false;
+      if (current?.terminalId !== terminal.id || current.lifecycle !== "running") {
+        return;
       }
 
       disposeLifecycleListeners?.();
       disposeLifecycleListeners = null;
 
-      if (input.removeRoute && hostname) {
-        serviceProxy.removeWorkspaceService({ workspaceId, scriptName });
+      if (input.closeTunnel && serviceScript) {
+        void closeServiceTunnel(tunnelManager, workspaceId, scriptName);
       }
       runtimeStore.set({
         workspaceId,
         scriptName,
         type: scriptType,
-        packageJson,
         lifecycle: "stopped",
         terminalId: terminal.id,
         exitCode: input.exitCode,
+        port: null,
       });
       onLifecycleChanged?.();
       logger?.info(
         {
           scriptName,
-          hostname,
           exitCode: input.exitCode,
           terminalId: terminal.id,
         },
         "Stopped worktree script",
       );
-      return true;
     };
 
     const unsubscribeExit = terminal.onExit((info) => {
       stopRuntimeIfCurrent({
         exitCode: info.exitCode,
-        removeRoute: true,
+        closeTunnel: true,
       });
     });
 
     let unsubscribeCommandFinished: (() => void) | null = null;
-
+    if (!serviceScript) {
+      unsubscribeCommandFinished = terminal.onCommandFinished((info) => {
+        stopRuntimeIfCurrent({ exitCode: info.exitCode, closeTunnel: false });
+      });
+    }
     disposeLifecycleListeners = () => {
       unsubscribeExit();
       unsubscribeCommandFinished?.();
@@ -705,44 +625,28 @@ export async function spawnWorkspaceScript(
     if (!reusableTerminal) {
       await waitForTerminalBootstrapReadiness(terminal);
     }
-    if (!isCurrentRuntimeRunning()) {
-      // Exit handling already recorded the stopped state; rollback must not erase it.
-      runtimeRegistered = false;
-      throw new Error(`Terminal stopped before script '${scriptName}' could start`);
-    }
-    if (!serviceScript) {
-      unsubscribeCommandFinished = terminal.onCommandFinished((info) => {
-        const completed = stopRuntimeIfCurrent({ exitCode: info.exitCode, removeRoute: false });
-        if (completed) terminal.setActivity("idle");
-      });
-      terminal.setActivity("working");
-    }
-    terminal.send(dispatch);
+    terminal.send({ type: "input", data: `${config.command}\r` });
 
     logger?.info(
       {
         scriptName,
-        hostname,
         port,
         terminalId: terminal.id,
         type: scriptType,
       },
-      serviceScript
-        ? `Registered script proxy: ${hostname} -> 127.0.0.1:${port}`
-        : "Started workspace script",
+      serviceScript ? `Started workspace service on 127.0.0.1:${port}` : "Started workspace script",
     );
 
     onLifecycleChanged?.();
     return {
       scriptName,
-      hostname,
       port,
       terminalId: terminal.id,
     };
   } catch (error) {
     disposeLifecycleListeners?.();
-    if (routeRegistered && hostname) {
-      serviceProxy.removeServiceRoutesByHostnames([hostname]);
+    if (serviceScript) {
+      void closeServiceTunnel(tunnelManager, workspaceId, scriptName);
     }
     if (runtimeRegistered) {
       runtimeStore.remove({ workspaceId, scriptName });
@@ -753,24 +657,11 @@ export async function spawnWorkspaceScript(
         scriptName,
         repoRoot,
         branchName,
-        hostname,
         port,
         command: config.command,
       },
       "Failed to spawn worktree script",
     );
     throw error;
-  }
-}
-
-export function teardownWorktreeScripts(options: {
-  hostnames: string[];
-  serviceProxy: Pick<ServiceProxySubsystem, "removeServiceRoutesByHostnames">;
-  logger: Logger;
-}): void {
-  const { hostnames, serviceProxy, logger } = options;
-  serviceProxy.removeServiceRoutesByHostnames(hostnames);
-  for (const hostname of hostnames) {
-    logger.info({ hostname }, "Removed script proxy route");
   }
 }

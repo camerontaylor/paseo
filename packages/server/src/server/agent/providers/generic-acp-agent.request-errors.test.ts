@@ -19,6 +19,15 @@ describe("GenericACPAgentClient request errors", () => {
     });
   });
 
+  test("keeps plain-text error data when the agent rejects a thinking level", async () => {
+    await withFakeACPAgent("reject-string-config", async (command, cwd) => {
+      const client = new GenericACPAgentClient({ logger: createTestLogger(), command });
+      await expect(
+        client.createSession({ provider: "acp", cwd, thinkingOptionId: "high" }),
+      ).rejects.toThrow("Invalid params: This model does not support that thinking level");
+    });
+  });
+
   test("reports the agent's message when it rejects the configured thinking option", async () => {
     await withFakeACPAgent("reject-set-config-option", async (command, cwd) => {
       const client = new GenericACPAgentClient({ logger: createTestLogger(), command });
@@ -99,7 +108,8 @@ async function withFakeACPAgent(
     | "reject-model-config"
     | "missing-model-choice"
     | "no-model-selector"
-    | "config-model-only",
+    | "config-model-only"
+    | "reject-string-config",
   run: (command: [string, ...string[]], cwd: string) => Promise<void>,
 ): Promise<void> {
   const testDir = await mkdtemp(path.join(tmpdir(), "paseo-acp-request-errors-"));
@@ -200,6 +210,14 @@ rl.on("line", (line) => {
     write({
       id: message.id,
       error: { code: -32603, message: "Internal error", data: { details: "Mode plan is not allowed" } },
+    });
+    return;
+  }
+
+  if (message.method === "session/set_config_option" && mode === "reject-string-config") {
+    write({
+      id: message.id,
+      error: { code: -32602, message: "Invalid params", data: "This model does not support that thinking level" },
     });
     return;
   }
