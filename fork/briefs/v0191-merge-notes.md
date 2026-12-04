@@ -109,18 +109,21 @@ drops a fork carry that has to be re-applied.
   `handleSendAgentMessage`), and `packages/server/src/server/agent-queue/` (still present,
   uncompiled against the new protocol).
 
-## First typecheck signal (d9a26704c)
+## Build and typecheck signal (after the WIP commit)
 
-`npm run typecheck` reports 1332 errors and stops at `packages/cli`. Distribution by kind:
-`TS2339` (property does not exist) 447, `TS2305` (module has no exported member) 233,
-`TS7006` (implicit any parameter) 111, `TS2353` (unknown property in object literal) 95,
-`TS2322` (type mismatch) 88, `TS2307` (module not found) 78.
-
-The first errors are in the plugin workspaces (`antigravity-provider/server/provider.ts`:
-`turnEnd` transformer hook and `includeToolCall` option, `usage.ts` `refresh`), i.e. the plugin
-SDK surface the fork's providers use, followed by the queue-era protocol symbols removed from
-`packages/protocol/src/messages.ts`. Those two groups decide whether the queue retirement is a
-deletion or a port: the plugin errors are independent of that decision and can be fixed first.
+- `npm run build:client` (protocol, relay, client) now passes. Reaching that took removing the
+  dangling fork queue aliases from `protocol/src/messages.ts` and deleting the orphaned
+  `client/src/agent-queue-handle.ts`; both are marked QUEUE-PENDING and restore from `4b2f0d4cd`.
+- `npm run typecheck -w @getpaseo/server` reports 171 errors. Only 10 are inside
+  `server/agent-queue/`; the rest are the merge seams that still need work, led by
+  `server/session.ts` (63), `server/plugins/plugin-process.ts` (15), `server/agent/plugin-provider.ts`
+  (9), `server/agent/agent-manager.ts` (8), `server/plugins/plugin-process-protocol.ts` (7).
+  Typical shapes: `AgentQueueService` references left where the queue was retired,
+  `handleSendAgentMessage` and `reloadAgentSession` on the voice host resolving against the fork's
+  older `Session`, and `WorkspaceScriptsService.openTunnel` missing because the fork's scripts
+  service won that file over upstream's tunnel work.
+- `packages/plugin` was not typechecked after the client build; the earlier 1332-error run was
+  measured against stale workspace declarations, so treat that number as an upper bound only.
 
 ## Next steps after the queue decision
 

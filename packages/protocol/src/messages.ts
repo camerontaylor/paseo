@@ -9067,10 +9067,10 @@ export type DictationStreamCancelMessage = z.infer<typeof DictationStreamCancelM
 export type CreateAgentRequestMessage = z.infer<typeof CreateAgentRequestMessageSchema>;
 export type AgentAttachment = z.infer<typeof AgentAttachmentSchema>;
 export type AgentAttachmentWire = z.infer<typeof AgentAttachmentWireSchema>;
-export type QueuedAgentMessage = z.infer<typeof QueuedAgentMessageSchema>;
-export type QueuedAgentMessageImage = z.infer<typeof QueuedAgentMessageImageSchema>;
-export type QueuedComposerAttachment = z.infer<typeof QueuedComposerAttachmentSchema>;
-export type AgentQueueUpdateMessage = z.infer<typeof AgentQueueUpdateMessageSchema>;
+// QUEUE-PENDING: the fork's durable-queue schemas (QueuedAgentMessageSchema,
+// QueuedAgentMessageImageSchema, QueuedComposerAttachmentSchema, AgentQueueUpdateMessageSchema)
+// and these aliases were removed with the queue retirement; restore them from 4b2f0d4cd if the
+// fork queue stays.
 export type ForgeChangeRequestAttachment = z.infer<typeof ForgeChangeRequestAttachmentSchema>;
 export type ForgeIssueAttachment = z.infer<typeof ForgeIssueAttachmentSchema>;
 export type UploadedFileAttachment = z.infer<typeof UploadedFileAttachmentSchema>;

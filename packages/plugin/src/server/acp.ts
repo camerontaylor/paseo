@@ -65,6 +65,13 @@ export interface AcpOptions {
   waitForInitialCommands?: boolean;
   initialCommandsTimeoutMs?: number;
   /**
+   * Whether a tool call becomes a timeline row. The shim learns a call's kind from the update
+   * on its first update. An excluded call still backs permission requests, but adds no timeline
+   * row, does not end the streamed message, does not clear `lastAssistantMessage`, and does not
+   * keep the turn open. Defaults to all tool calls.
+   */
+  includeToolCall?: (toolCall: AcpToolCallSnapshot) => boolean;
+  /**
    * For an agent that streams history after its session/load response: publish the session
    * as ready once this long passes without a history update.
    */
@@ -92,6 +99,16 @@ export interface AcpOptions {
 export interface AcpContext {
   sessionId: string;
   agentCapabilities?: JsonValue;
+}
+
+export interface AcpTurnEndContext extends AcpContext {
+  /** The ACP `stopReason` of the reply. */
+  stopReason: string;
+  /**
+   * Text of the assistant message that ended the reply. Absent when a tool call, tool call update,
+   * thought or plan came after the last message, or when the reply had no message.
+   */
+  lastAssistantMessage?: string;
 }
 
 export interface AcpConnectionPolicy {
@@ -187,6 +204,15 @@ export interface AcpTransformer {
   attach?(info: { response: JsonValue }, context: AcpContext): AcpSessionPolicy | null;
   /** Vendor metadata for a prompt. The shim sends it as `_meta` on `session/prompt`. */
   prompt?(info: AcpPromptInfo, context: AcpPolicyContext): AcpPromptMetadata | null;
+  /**
+   * Inspects an agent reply that resolved without being canceled, before Paseo accepts it.
+   * Return `{ state: "failed", error }` to report it as a failure. It can run more than once
+   * in a turn, so keep it free of side effects.
+   */
+  turnEnd?(
+    context: AcpTurnEndContext,
+  ): { state: "failed"; error: ProviderError } | null | undefined;
+
   /** Decode an older saved session and supply extension metadata for session/new or session/load. */
   sessionOpen?(context: {
     persistence?: ProviderPersistence;
