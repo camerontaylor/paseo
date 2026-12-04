@@ -711,7 +711,7 @@ interface PendingForegroundTurnStart {
   agentId: string;
   pendingRun: PendingForegroundRun;
   prompt: AgentPromptInput;
-  options?: AgentRunOptions;
+  options?: AgentPromptSubmissionOptions;
   promptStart?: ForegroundPromptStart;
 }
 
@@ -3168,6 +3168,7 @@ export class AgentManager {
     overrides?: Partial<AgentSessionConfig>,
     options?: { rehydrateFromDisk?: boolean; requireVoiceSpeak?: boolean },
   ): Promise<{ agent: ManagedAgent; rewind: RewindSettlement }> {
+    const { rehydrateFromDisk = true } = options ?? {};
     this.assertAcceptingAgentRegistrations();
     let existing = this.requireSessionAgent(agentId);
     if (this.hasInFlightRun(agentId)) {
@@ -3247,7 +3248,7 @@ export class AgentManager {
 
       if (rehydrateFromDisk) {
         // Provider children of the closed session are gone; the next open re-reads them.
-        this.discardReloadedChildren(agentId);
+        await this.discardReloadedChildren(agentId);
       }
 
       const loadedConfig = await this.loadedSessionConfig(loadsNativeConfig, session, storedConfig);
@@ -3298,8 +3299,8 @@ export class AgentManager {
     }
   }
 
-  private discardReloadedChildren(agentId: string): void {
-    for (const event of this.providerSubagents.deleteParent(agentId)) {
+  private async discardReloadedChildren(agentId: string): Promise<void> {
+    for (const event of await this.providerSubagents.deleteParent(agentId)) {
       this.dispatch({ type: "provider_subagent", event });
     }
   }
@@ -6785,7 +6786,6 @@ export class AgentManager {
     session: AgentSession;
     config: AgentSessionConfig;
     now: Date;
-    durableTimelineHasRows: boolean;
     options?:
       | {
           createdAt?: Date;
@@ -6801,7 +6801,7 @@ export class AgentManager {
         }
       | undefined;
   }) {
-    const { session, config, durableTimelineHasRows, options } = params;
+    const { session, config, options } = params;
     return {
       persistence: normalizePersistenceForConfig(
         options?.persistence ?? session.describePersistence(),

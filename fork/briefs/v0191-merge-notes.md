@@ -118,14 +118,21 @@ drops a fork carry that has to be re-applied.
   into the fork's `server/provider.ts` (`catalogRefresh`, `launchWrap`, `ProviderClientInfo`,
   `request.cancel`, `parseProviderInput`, `parseProviderEvent`, `session.launch_wrap`) plus
   `includeToolCall`/`turnEnd`/`interruptGraceMs`/`interruptKillGraceMs` in `server/acp.ts`.
-- `npm run typecheck -w @getpaseo/server` is down from 171 to 112 errors after those builds.
+- `npm run typecheck -w @getpaseo/server` is down from 171 to 106 errors after those builds.
   `session.ts` holds 63 of them, split between the queue retirement (`AgentQueueService`,
   `AgentQueueSnapshot`, `agentQueueService` on `SessionOptions`) and the voice host mismatch
   (`handleSendAgentMessage`, `reloadAgentSession` resolving against the fork's older `Session`).
-  The rest: `bootstrap.ts` 6, `agent-manager.ts` 6, `preprocess-image.ts` 5 (missing
-  `@silvia-odwyer/photon-node`), `websocket-server.ts` 3, `workspace-scripts-service.ts` 3
-  (`openTunnel` absent because the fork's scripts service won that file), and a tail of 1-2 line
-  misses.
+  `agent-manager.ts` is now clean. The rest: `bootstrap.ts` 6 (two missing
+  `@modelcontextprotocol/*` modules plus the scripts health-check callback shape),
+  `preprocess-image.ts` 5 and `exif-orientation.ts` 2 (missing `@silvia-odwyer/photon-node`,
+  i.e. the worktree's shared `node_modules` predates the merged lockfile), `websocket-server.ts`
+  6 (fork voice broker against upstream wiring), `workspace-scripts-service.ts` 3 (fork's
+  scripts service kept while upstream callers expect `openTunnel`/`service-proxy`), and a tail
+  of 1-2 line misses.
+
+The queue-independent work left is small and named: reconcile `websocket-server.ts` with the
+fork voice broker, reconcile `workspace-scripts-service.ts` with upstream's tunnel model, and
+run a full `npm ci` in this worktree so the missilg modules resolve.
 - The earlier 1332-error count was measured against stale workspace declarations and should be
   ignored.
 
