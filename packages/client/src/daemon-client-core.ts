@@ -540,6 +540,8 @@ export interface SendMessageOptions {
   sourceAgentServerId?: string;
   sessionMode?: string;
   messageId?: string;
+  /** Explicit skill selection: a name selects, `null` clears, omission leaves it unchanged. */
+  skill?: string | null;
   /**
    * Agent sources default to queue: wait for the running turn to end. Non-agent sources default to
    * interrupt and may also pass steer or queue.
@@ -4718,6 +4720,7 @@ export class DaemonClientCore {
       sourceAgentId: options.sourceAgentId,
       sourceAgentServerId: options.sourceAgentServerId,
       sessionMode: options.sessionMode,
+      ...(options.skill === undefined ? {} : { skill: options.skill }),
       ...(messageId ? { messageId } : {}),
       activeTurnBehavior,
       images: options.images,
@@ -7183,7 +7186,9 @@ export class DaemonClientCore {
             ? message.payload
             : null,
       });
-      if (response.error !== null) throw new Error(response.error);
+      // COMPAT(usageReportsStreaming): added in v0.11.1, remove after 2027-04-08.
+      // A host that answers without an `error` field reports no failure.
+      if (response.error) throw new Error(response.error);
       // COMPAT(usageReportsStreaming): added in v0.11.1, remove after 2027-04-08 once all hosts advertise usageReportsStreaming.
       // beta.3 hosts send reports in the response; later hosts stream updates and send none.
       if (response.reports !== undefined) {

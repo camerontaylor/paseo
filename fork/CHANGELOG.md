@@ -73,12 +73,14 @@ status pulse; `resolveInlinePathOpen` in `path-open.ts`; the Windows one-way
 `killPtyProcess` guard alongside upstream's `forceKillPtyProcess` tree kill; and
 provider-account `identify` in the claude, codex and copilot usage plugins.
 
-**Dropped: the fork's per-message `skill` send option.** Upstream models skills
-as agent-profile selection plus prompt metadata, and the app no longer sends a
-skill with a prompt (the skill autocomplete inserts text). The wire field,
-`SendMessageOptions.skill`, and the daemon-side forwarding are removed. The
-plugin SDK keeps `ProviderPrompt.skill`, because the jcode transformer sends it
-as `_meta.jcode.skill`.
+**Kept: the per-message `skill` send option.** Upstream models skills as agent-profile
+selection plus prompt metadata, and the app no longer sends one with a prompt (the
+skill autocomplete inserts text). The client API still has to carry it, because the
+pinned jcode v1 acceptance suite selects and clears a skill through
+`sendMessage(agentId, text, { skill })` and asserts the appended reminder; without
+the field those two scenarios fail. It stays a client option and a wire field
+(`send_agent_message_request.skill`), forwarded as `runOptions.skill` so the
+provider's `ProviderPrompt.skill` is populated; nothing in the app sets it.
 
 **Restored after the second CI round dropped or forgot them.** ACP:
 `sessionConfigSchema.wrap`; `runAcpProvider`'s `catalogRefresh`, workspace-only
@@ -86,7 +88,9 @@ as `_meta.jcode.skill`.
 input variant; the `session.pending_work` event schema. Usage: the daemon's
 `features.usageReportsStreaming` flag and the client's `response.reports`
 fallback, without which a client on this daemon validated no streamed reports
-and listed none. `server_info.features` also lost four fork-only advertisements,
+and listed none; that restoration also treated an absent `error` field as a
+failure, so `listUsageReports` threw an empty `Error` at hosts that answer
+without one. `server_info.features` also lost four fork-only advertisements,
 so the app hid the features they gate: `forgeSearchChecks` (the project PR list
 rendered no check pills), `companionStreamPortV1`, and
 `providerConfigRename`/`providerConfigReplace`. `durableAgentQueueV1` is

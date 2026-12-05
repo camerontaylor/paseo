@@ -10339,6 +10339,7 @@ export class Session {
           attachments: msg.images?.length ? undefined : msg.attachments,
           ...(msg.images?.length ? { resolveAttachments: () => this.queuedAttachments(msg) } : {}),
           ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
+          ...(msg.skill === undefined ? {} : { runOptions: { skill: msg.skill } }),
           messageId: msg.messageId,
           fingerprint,
           activeTurnBehavior: requested === "steer" ? "steer" : "interrupt",
