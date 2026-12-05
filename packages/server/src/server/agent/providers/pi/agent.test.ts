@@ -3139,8 +3139,14 @@ describe("PiRpcAgentSession", () => {
     session.subscribe((event) => {
       if (event.type === "thinking_option_changed") changes.push(event);
     });
-    await session.startTurn("/custom-command");
-    pi.latestSession().state = { ...pi.latestSession().state, thinkingLevel: "high" };
+    const fakeSession = pi.latestSession();
+    fakeSession.holdNextPrompt();
+    const starting = session.startTurn("/custom-command");
+    // A local slash command finishes inside the prompt, so its effort change is only visible to
+    // the state barrier startTurn awaits after the prompt resolves.
+    fakeSession.state = { ...fakeSession.state, thinkingLevel: "high" };
+    await fakeSession.answerHeldPrompt();
+    await starting;
     await flushTurnScheduling();
     expect(session.describePersistence()?.metadata?.thinkingOptionId).toBe("high");
     expect(changes).toEqual([

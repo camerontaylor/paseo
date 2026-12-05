@@ -7409,10 +7409,10 @@ describe("ACPAgentSession interrupt settlement and hung-cancel retirement (#3256
 
       await session.interrupt();
 
-      // interrupt() waited until the turn settled as canceled, without killing the child.
-      expect(
-        events.some((event) => event.type === "turn_canceled" && event.turnId === turnId),
-      ).toBe(true);
+      // interrupt() returned once the cancellation write settled; the turn still settles as
+      // canceled as the child answers, without killing it.
+      const sawCancel = () => events.filter((event) => event.type === "turn_canceled");
+      await vi.waitFor(() => expect(sawCancel()).toEqual([expect.objectContaining({ turnId })]));
       expect(asInternals<ACPSessionInternals>(session).activeForegroundTurnId).toBeNull();
       expect(() => process.kill(firstPid, 0)).not.toThrow();
 
@@ -7488,12 +7488,16 @@ describe("ACPAgentSession interrupt settlement and hung-cancel retirement (#3256
         expect(secondCancel).toEqual({ status: "not_running" });
         await drainingFirst;
 
-        // Hung child (which ignored SIGTERM) was SIGKILLed and retired cleanly.
-        expect(() => process.kill(firstPid, 0)).toThrow();
-        expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle");
-        expect(terminalEvents(events)).toEqual([
-          expect.objectContaining({ type: "turn_canceled" }),
-        ]);
+        // Hung child (which ignored SIGTERM) was SIGKILLed and retired cleanly. Stop returns at
+        // the cancellation write, so the escalation is observed rather than awaited.
+        const processGone = () => expect(() => process.kill(firstPid, 0)).toThrow();
+        await vi.waitFor(processGone);
+        await vi.waitFor(() => expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle"));
+        await vi.waitFor(() =>
+          expect(terminalEvents(events)).toEqual([
+            expect.objectContaining({ type: "turn_canceled" }),
+          ]),
+        );
 
         // Direct reuse of the retired session signals stale so AgentManager reloads it.
         await expect(firstSession.startTurn("stale-check")).rejects.toBeInstanceOf(
@@ -7504,16 +7508,29 @@ describe("ACPAgentSession interrupt settlement and hung-cancel retirement (#3256
         const result = await manager.runAgent(agent.id, "recovered");
         expect(result.finalText).toBe("ok:recovered");
 
-        const pids = (await readFile(pidLog, "utf8")).trim().split("\n").map(Number);
-        const reloadedPid = pids.at(-1)!;
-        expect(reloadedPid).not.toBe(firstPid);
         const methods = (await readFile(methodLog, "utf8"))
           .trim()
           .split("\n")
-          .map((line) => JSON.parse(line) as { pid: number; method: string });
+          .map((line) => JSON.parse(line) as { pid: number; method: string; params: unknown });
         const expectedMethod = resumeMode === "load" ? "session/load" : "session/resume";
+        // Match the resume on its own evidence: the recovery prompt ran on a new process that
+        // resumed this session. The newest pid in the log is not that process, because probing a
+        // session identity spawns one of its own.
+        const resumed = methods.filter(
+          (entry) =>
+            entry.method === expectedMethod &&
+            (entry.params as { sessionId?: string }).sessionId === "acp-session-1",
+        );
+        expect(resumed).toHaveLength(1);
+        const resumedPid = resumed[0]!.pid;
+        expect(resumedPid).not.toBe(firstPid);
         expect(
-          methods.some((entry) => entry.pid === reloadedPid && entry.method === expectedMethod),
+          methods.some(
+            (entry) =>
+              entry.pid === resumedPid &&
+              entry.method === "session/prompt" &&
+              JSON.stringify(entry.params).includes("recovered"),
+          ),
         ).toBe(true);
       } finally {
         await Promise.all(manager.listAgents().map((item) => manager.closeAgent(item.id)));
@@ -7548,17 +7565,23 @@ describe("ACPAgentSession interrupt settlement and hung-cancel retirement (#3256
 
       await session.interrupt();
 
-      expect(() => process.kill(firstPid, 0)).toThrow();
-      expect(asInternals<ACPSessionInternals>(session).activeForegroundTurnId).toBeNull();
-      const terminals = terminalEvents(events);
-      expect(terminals).toEqual([
-        expect.objectContaining({ type: "turn_canceled", turnId }),
-        expect.objectContaining({
-          type: "turn_failed",
-          error: expect.stringMatching(/does not support session resume/i),
-        }),
-      ]);
-      expect(terminals[1]).not.toHaveProperty("turnId");
+      // Stop returns at the cancellation write; the hung child is killed and the turn retired
+      // shortly after.
+      const processGone = () => expect(() => process.kill(firstPid, 0)).toThrow();
+      await vi.waitFor(processGone);
+      await vi.waitFor(() =>
+        expect(asInternals<ACPSessionInternals>(session).activeForegroundTurnId).toBeNull(),
+      );
+      await vi.waitFor(() =>
+        expect(terminalEvents(events)).toEqual([
+          expect.objectContaining({ type: "turn_canceled", turnId }),
+          expect.objectContaining({
+            type: "turn_failed",
+            error: expect.stringMatching(/does not support session resume/i),
+          }),
+        ]),
+      );
+      expect(terminalEvents(events)[1]).not.toHaveProperty("turnId");
 
       await expect(session.startTurn("follow-up")).rejects.toThrow(
         /does not support session resume/i,
@@ -7601,25 +7624,19 @@ describe("ACPAgentSession interrupt settlement and hung-cancel retirement (#3256
       };
 
       await session.startTurn("slow-cancel");
-      let done = false;
-      const interrupting = (async () => {
-        await session.interrupt();
-        done = true;
-      })();
+      const interrupting = session.interrupt();
+      // Stop resolves at the cancellation write; escalation is what waits out the grace window.
+      await interrupting;
 
       // Must NOT escalate at 3s or 9.9s (event-loop stalls need the full 10s window).
       await vi.advanceTimersByTimeAsync(3_500);
-      expect(done).toBe(false);
       expect(terminator.terminated).toHaveLength(0);
 
       await vi.advanceTimersByTimeAsync(6_400);
-      expect(done).toBe(false);
       expect(terminator.terminated).toHaveLength(0);
 
       await vi.advanceTimersByTimeAsync(200);
-      await interrupting;
-      expect(done).toBe(true);
-      expect(terminator.terminated).toContain(child);
+      await vi.waitFor(() => expect(terminator.terminated).toContain(child));
       resolvePrompt({ stopReason: "cancelled" });
     } finally {
       vi.useRealTimers();

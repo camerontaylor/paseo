@@ -179,7 +179,7 @@ test.describe("CodeMirror workspace file editing", () => {
         await expect
           .poll(() => readClipboard(page))
           .toBe(path.join(session.cwd, "report%20draft.md"));
-        await expect(page.getByText("Copied File path", { exact: true })).toBeVisible();
+        await expect(page.getByText("Copied Path", { exact: true })).toBeVisible();
 
         await selectFileView(page, "Preview");
         await trigger.click();
@@ -256,7 +256,7 @@ test.describe("CodeMirror workspace file editing", () => {
     await expect(trigger).toBeEnabled();
     await expect.poll(() => readClipboard(page)).toBe(path.join(workspace.repoPath, "report.md"));
     await expect(page.getByText("Copy failed", { exact: true })).toBeHidden();
-    await expect(page.getByText("Copied File path", { exact: true })).toBeVisible();
+    await expect(page.getByText("Copied Path", { exact: true })).toBeVisible();
   });
 
   test("downloads an assistant-linked binary outside the workspace", async ({ page }, testInfo) => {

@@ -77,6 +77,10 @@ export function createTreeKillTerminator(
     const gracefulSignal = options.gracefulSignal ?? "SIGTERM";
     if (launcherExited && processGroupId !== undefined) {
       signalGroup(processGroupId, gracefulSignal);
+    } else if (gracefulSignal === "SIGKILL") {
+      // The caller already decided the tree dies (a stop that timed out), so the detached tail is
+      // not spared: waiting first would let the launcher exit and hide it from every walk.
+      await deps.signalTree(child, gracefulSignal);
     } else {
       await signalAttachedProcessTree(child, gracefulSignal, deps);
     }

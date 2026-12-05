@@ -228,6 +228,31 @@ Three fork tests now assert upstream's behaviour instead of the fork's:
 subscribers rather than yielded on the caller's stream (so a late subscriber
 replays it, and a replacement's start is observed there).
 
+**Fixed what the ACP and process-tree carries broke in upstream's own tests.**
+`interrupt()` keeps the fork's contract (returning means the cancellation write
+settled) and starts upstream's hung-turn escalation unawaited, so upstream's
+six retirement tests now observe the kill and the terminal instead of reading
+them straight off `interrupt()`. Retirement itself had to change: the stop
+ledger only accepts a terminal while the identity it captured is still live,
+and retirement clears the connection before emitting, so `finishTurn` dropped
+both the `turn_canceled` and the foreground slot. The retired turn is now
+recorded (`retiredTurnId`) and the ledger accepts its terminal without an
+identity, which is the same statement the retirement is making.
+
+Two termination bugs came with the same merge. Probe cleanup inherited
+`ACP_PROVIDER_TERMINATION`'s `spareDetachedOnForce`, so a stale import probe's
+force signal spared the very processes it was meant to reap: sparing belongs to
+a live agent's child, whose detached `jcode serve` other processes share, and a
+probe is the daemon's own throwaway. `tree-kill` also restricted its first pass
+to attached descendants, which is right for a graceful `SIGTERM` request and
+wrong when the caller passes `SIGKILL` because a stop already timed out: the
+launcher exits, the detached tail reparents, and no later walk can find it.
+
+Upstream's `provider-account-discovery` test is deleted. It asserted the
+`provider.<id>` rows the fork's `providerAccountUsageInputs` appended, and that
+helper is gone: configured providers are discovered as their own scopes through
+`providerEnvironments`, which `usage-sources/index.test.ts` already pins.
+
 ## 0.17.4 base decision — 2026-11-25
 
 Merge upstream `v0.17.4` (`2b3559b10`: upstream main `1fea66215` plus four

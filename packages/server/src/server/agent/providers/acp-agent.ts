@@ -2253,6 +2253,9 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     resolveSettled: () => void;
   } | null = null;
   private retiringForInterrupt = false;
+  // The turn whose child this session retired after a cancel timed out. Its identity is gone by
+  // construction, so the stop ledger accepts this turn's terminal without one.
+  private retiredTurnId: string | null = null;
   private retiredAfterInterrupt = false;
   private fallbackAssistantMessageId: string | null = null;
   private closed = false;
@@ -3803,6 +3806,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       this.child = null;
       this.connection = null;
       this.retiredAfterInterrupt = true;
+      this.retiredTurnId = turnId;
       this.synthesizeCanceledToolCalls();
       this.toolCalls.clear();
     } finally {
@@ -3817,6 +3821,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       type: "turn_canceled",
       provider: this.provider,
       reason: "Interrupted after cancel timeout",
+      turnId,
     });
 
     if (!this.canResumeSession()) {
@@ -4891,7 +4896,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
     const stop = this.stop;
     if (stop && turnId === stop.stoppedTurnId) {
-      if (!this.stopIdentityMatches(stop)) {
+      if (!this.stopIdentityMatches(stop) && turnId !== this.retiredTurnId) {
         this.logger.warn(
           { stopId: stop.stopId, turnId, sessionId: stop.sessionId },
           "Ignored ACP terminal for the stopped turn: session identity changed",
@@ -5734,8 +5739,10 @@ async function terminateChildProcess(
   terminate: ProcessTerminator,
 ): Promise<void> {
   try {
+    // A probe is the daemon's own short-lived process: nothing it leaves behind is shared, so the
+    // force signal reaps the whole tree. `spareDetachedOnForce` belongs to a live agent's child,
+    // whose detached `jcode serve` other processes hold.
     await terminate(child, {
-      ...ACP_PROVIDER_TERMINATION,
       gracefulTimeoutMs: timeoutMs,
       forceTimeoutMs: timeoutMs,
       ownsProcessGroup,

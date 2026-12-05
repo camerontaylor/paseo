@@ -16391,7 +16391,10 @@ interface ManagedAcpInternals {
 const MANAGED_ACP_PROVIDER = "claude-acp";
 const MANAGED_ACP_SESSION_ID = "acp-session-1";
 
-function createManagedAcpSession(sessionLogger: ReturnType<typeof createTestLogger>): {
+function createManagedAcpSession(
+  sessionLogger: ReturnType<typeof createTestLogger>,
+  options: { interruptGraceMs?: number } = {},
+): {
   session: ACPAgentSession;
   prompt: DeferredCalls<PromptResponse>;
   cancel: DeferredCalls<void>;
@@ -16412,6 +16415,7 @@ function createManagedAcpSession(sessionLogger: ReturnType<typeof createTestLogg
         supportsReasoningStream: true,
         supportsToolInvocations: true,
       },
+      ...options,
     },
   );
 
@@ -16460,11 +16464,14 @@ interface ManagedAcpHarness {
   logs: CapturedLog[];
 }
 
-async function createManagedAcpHarness(): Promise<ManagedAcpHarness> {
+async function createManagedAcpHarness(
+  options: { interruptGraceMs?: number } = {},
+): Promise<ManagedAcpHarness> {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-acp-stop-"));
   const logs: CapturedLog[] = [];
   const { session, prompt, cancel, internals } = createManagedAcpSession(
     createCapturingLogger("acp", logs),
+    options,
   );
   const manager = new AgentManager({
     clients: { [MANAGED_ACP_PROVIDER]: new ManagedAcpClient(session) },
@@ -16846,7 +16853,9 @@ describe("AgentManager ACP cancellation boundary", () => {
 
   // Plan: manager integration test 7.
   test("7. the 10s admission deadline rejects the replacement without sending a prompt or reporting readiness", async () => {
-    const harness = await createManagedAcpHarness();
+    // The hung-turn escalation shares the 10s window; push it out so this test's facts are about
+    // the admission deadline alone.
+    const harness = await createManagedAcpHarness({ interruptGraceMs: 60_000 });
     const first = collectAgentStream(harness.manager.streamAgent(harness.agentId, "original"));
     await harness.manager.waitForAgentRunStart(harness.agentId);
 
