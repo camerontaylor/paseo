@@ -415,7 +415,8 @@ describe("jcodePeerTurns through an ACP connection", () => {
       "item:peer output",
       "turn:failed",
     ]);
-    expect(ended).not.toHaveProperty("error");
+    // A failed turn always explains itself; a malformed vendor error becomes the generic reason.
+    expect(ended).toMatchObject({ state: "failed", error: { message: "ACP turn failed" } });
   });
 
   it("cancels a peer turn", async () => {

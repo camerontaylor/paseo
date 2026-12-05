@@ -104,7 +104,15 @@ export async function fetchUsage(
   fetchApi: typeof fetch = fetch,
 ): Promise<UsageReport> {
   const token = await readToken(input);
-  if (!token) throw new Error("Copilot login store no longer exists");
+  if (!token) {
+    // A configured account stays visible without a credential; the row says why it has no usage.
+    if ("providerId" in input)
+      return unavailable({
+        kind: "no_quota",
+        detail: "No Copilot token is configured for this provider account.",
+      });
+    throw new Error("Copilot login store no longer exists");
+  }
 
   const res = await fetchApi("https://api.github.com/copilot_internal/user", {
     signal: AbortSignal.timeout(15_000),

@@ -272,6 +272,19 @@ that looked wrong.
   page fits `largestFittingProjectedLimit`, which is also what keeps a page under
   a relay client's cap. An absent budget keeps upstream's item paging untouched.
 
+**Restored three carry details the built-in plugin tests caught** once the
+earlier failing step stopped hiding that suite.
+
+- `resolveClaudeCredentials` lost its routeless branch, so the default login
+  crashed on `route.store` instead of reading the Keychain and then
+  `CLAUDE_CONFIG_DIR`/`~/.claude`. A configured provider account still reads only
+  its own directory.
+- Copilot's `fetchUsage` kept upstream's hard throw when there is no token. A
+  configured provider account stays visible without a credential, so it reports
+  `no_quota` with a reason instead; the throw is left for the host's own login.
+- A malformed vendor error on a failed peer turn now gets upstream's generic
+  `ACP turn failed` reason rather than an end event with no error at all.
+
 ## 0.17.4 base decision — 2026-11-25
 
 Merge upstream `v0.17.4` (`2b3559b10`: upstream main `1fea66215` plus four

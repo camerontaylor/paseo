@@ -581,12 +581,16 @@ function enabled(value: string | undefined): boolean {
 
 /** Re-read the selected login; the harness owns token refresh. */
 export async function resolveClaudeCredentials(
-  input: UsageInput,
+  input: UsageInput | Record<string, never>,
   lookup: ClaudeCredentialLookup = {},
 ): Promise<ClaudeCredentialRecord | null> {
   // A configured provider account reads only its own directory, never the default home or keychain.
   if ("providerId" in input)
     return input.configDir ? readCredentialFile(join(input.configDir, ".credentials.json")) : null;
+  if (!("route" in input)) {
+    const primary = await keychainCredentialRecord(lookup);
+    return primary ?? readCredentialFile(claudeCredentialPath(lookup));
+  }
   const route = input.route;
   if (route.store === "claude") return readCredentialFile(route.path);
   if (route.store === "keychain")
