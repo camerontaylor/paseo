@@ -1,4 +1,3 @@
-import { AgentRunState, type ForegroundPromptStart } from "./agent/agent-run-state.js";
 import {
   createWorkspaceRuntimeStore,
   type WorkspaceRuntimeStore,
@@ -43,11 +42,7 @@ import {
   terminalWorkerDirectory,
   writeTerminalCleanupRecord,
 } from "../terminal/terminal-worker-record.js";
-import {
-  OWNER_PERMISSIONS,
-  SessionAuthorization,
-  type DaemonPermission,
-} from "./authorization/index.js";
+import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { StructuredAgentFallbackError } from "./agent/agent-response-loop.js";
 import type { StoredAgentRecord } from "./agent/agent-storage.js";
@@ -509,7 +504,6 @@ interface SessionForTestOptions {
   messageReceipts?: SessionOptions["messageReceipts"];
   clientCapabilities?: Record<string, unknown>;
   permissions?: readonly DaemonPermission[];
-  agentQueueService?: SessionOptions["agentQueueService"];
   agentManager?: { [K in keyof SessionOptions["agentManager"]]?: unknown };
   agentStorage?: { [K in keyof SessionOptions["agentStorage"]]?: unknown };
   github?: Partial<ForgeService & GitHubService>;
@@ -595,7 +589,6 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     voiceOwner: options.voiceOwner,
     voiceBridge: options.voiceBridge,
     clientCapabilities: options.clientCapabilities,
-    agentQueueService: options.agentQueueService,
     onMessage: (message) => messages.push(message),
     ...(options.targetedMessages
       ? {
@@ -1806,7 +1799,9 @@ function createStoredAgentRecord(
 describe("plugin timeline append RPC", () => {
   test("stamps the plugin identity and returns the timeline position", async () => {
     const messages: SessionOutboundMessage[] = [];
-    const appendTimelineItem = vi.fn().mockResolvedValue({ seq: 7, epoch: "epoch-1" });
+    const appendTimelineItem = vi
+      .fn()
+      .mockResolvedValue({ seq: 7, epoch: "epoch-1", retirementCount: 0 });
     const session = createSessionForTest({
       clientId: "plugin:review",
       messages,
@@ -5266,7 +5261,6 @@ describe("session workspace script handling", () => {
         subscribeTerminalsChanged: vi.fn(() => () => {}),
         subscribeTerminalWorkspaceContributionChanged: vi.fn(() => () => {}),
       },
-      serviceProxy: { listRoutesForWorkspace: vi.fn(() => []) },
       scriptRuntimeStore: { listForWorkspace: vi.fn(() => []) },
       getDaemonTcpPort: () => 6767,
       getDaemonTcpHost: () => "127.0.0.1",
@@ -5284,10 +5278,8 @@ describe("session workspace script handling", () => {
       expect.objectContaining({
         repoRoot: "/tmp/repo",
         workspaceId: "workspace-1",
-        projectSlug: "paseo",
         branchName: "feature/service-scripts",
         scriptName: "api",
-        daemonPort: 6767,
         daemonListenHost: "127.0.0.1",
       }),
     );
@@ -6014,6 +6006,7 @@ describe("agent config setters", () => {
     return {
       waitForAgentClose: vi.fn().mockResolvedValue(undefined),
       getAgent: vi.fn(() => ({ id: "agent-1" })),
+      assertSettingsMutationAllowedDuringSwitch: vi.fn(),
       ...overrides,
     };
   }
@@ -6896,484 +6889,6 @@ test("does not publish internal agents' background work to subscribed clients", 
   });
   await new Promise<void>((resolve) => setImmediate(resolve));
   expect(messages.some((message) => message.type === "agent.background_work.update")).toBe(false);
-});
-
-test("a legacy send_agent_message_request never reaches the queue service", async () => {
-  const agentId = "11111111-1111-4111-8111-111111111111";
-  const messages: SessionOutboundMessage[] = [];
-  const { AgentQueueService } = await import("./agent-queue/service.js");
-  const { AgentQueueStore } = await import("./agent-queue/store.js");
-  const queueDir = mkdtempSync(join(tmpdir(), "session-legacy-send-queue-"));
-  try {
-    const queueService = new AgentQueueService({
-      store: new AgentQueueStore(queueDir),
-      agentManager: asAgentManager({}),
-      agentStorage: asAgentStorage({
-        get: vi.fn().mockResolvedValue(undefined),
-      }),
-      logger: pino({ level: "silent" }),
-      sendPrompt: vi.fn(async () => ({})),
-    });
-    const session = createSessionForTest({
-      messages,
-      agentQueueService: queueService,
-      agentManager: {
-        listAgents: vi.fn(() => [{ id: agentId }]),
-        getAgent: vi.fn(() => ({
-          id: agentId,
-          provider: "codex",
-          lifecycle: "idle",
-          pendingPermissions: new Set<string>(),
-        })),
-        setTitle: vi.fn(async () => {}),
-        hasInFlightRun: vi.fn(() => false),
-        tryRunOutOfBand: vi.fn(() => false),
-        streamAgent: vi.fn((_id, _prompt, _options, start: ForegroundPromptStart) =>
-          (async function* () {
-            const runs = new AgentRunState();
-            const run = runs.createPendingRun(agentId);
-            start.bind(run);
-            runs.settleForegroundStart(run, { status: "started", turnId: "legacy-turn" });
-            yield { type: "turn_started", provider: "codex", turnId: "legacy-turn" } as const;
-          })(),
-        ),
-        waitForAgentRunStart: vi.fn(async () => {}),
-        waitForAgentClose: vi.fn(async () => {}),
-        reloadStalePluginSession: vi.fn(async () => {}),
-      },
-      agentStorage: {
-        get: vi.fn().mockResolvedValue({ id: agentId, provider: "codex", cwd: "/tmp/x" }),
-        list: vi.fn().mockResolvedValue([{ id: agentId, provider: "codex", cwd: "/tmp/x" }]),
-      },
-    });
-
-    await session.handleMessage({
-      type: "send_agent_message_request",
-      requestId: "legacy-1",
-      agentId,
-      text: "keep working",
-      messageId: "legacy-msg-1",
-    });
-
-    // The released response shape, produced by the receipt-backed legacy path.
-    expect(messages).toEqual([
-      {
-        type: "send_agent_message_response",
-        payload: { requestId: "legacy-1", agentId, accepted: true, error: null },
-      },
-    ]);
-    // Queue admission never happened and nothing was stored.
-    expect((await queueService.list(agentId)).items).toEqual([]);
-  } finally {
-    rmSync(queueDir, { recursive: true, force: true });
-  }
-});
-
-test("agent.queue.enqueue.request admits through the queue service and mirrors the update on the subscribed lane", async () => {
-  const agentId = "11111111-1111-4111-8111-111111111111";
-  const messages: SessionOutboundMessage[] = [];
-  const targetedMessages: Array<{ source: object; message: SessionOutboundMessage }> = [];
-  const { AgentQueueService } = await import("./agent-queue/service.js");
-  const { AgentQueueStore } = await import("./agent-queue/store.js");
-  const queueDir = mkdtempSync(join(tmpdir(), "session-queue-rpc-"));
-  try {
-    const queueService = new AgentQueueService({
-      store: new AgentQueueStore(queueDir),
-      agentManager: asAgentManager({}),
-      agentStorage: asAgentStorage({ get: vi.fn().mockResolvedValue(undefined) }),
-      logger: pino({ level: "silent" }),
-      sendPrompt: vi.fn(async () => ({})),
-    });
-    const session = createSessionForTest({
-      messages,
-      targetedMessages,
-      agentQueueService: queueService,
-      clientCapabilities: { [CLIENT_CAPS.durableAgentQueue]: true },
-      agentManager: {
-        listAgents: vi.fn(() => [{ id: agentId }]),
-        // Proven handler dependency: without it the enqueue request answers with
-        // `rpc_error: Request failed: createStub: "getAgent" was called but not stubbed`, so the
-        // case never reaches its response.
-        getAgent: vi.fn(() => ({
-          id: agentId,
-          provider: "codex",
-          lifecycle: "idle",
-          pendingPermissions: new Set<string>(),
-        })),
-      },
-      agentStorage: {
-        get: vi.fn().mockResolvedValue(undefined),
-        list: vi.fn().mockResolvedValue([{ id: agentId, provider: "codex", cwd: "/tmp/x" }]),
-      },
-    });
-    // The shipped client advertises owned subscriptions and asks for the queue selector, so the
-    // response is correlated back to it and the update travels on the same proof-carrying lane.
-    const socket = {};
-    session.updateClientCapabilities(
-      { [CLIENT_CAPS.ownedSubscriptions]: true, [CLIENT_CAPS.durableAgentQueue]: true },
-      socket,
-    );
-    await session.handleMessage(
-      {
-        type: "session.events.set_subscription.request",
-        requestId: "queue-subscription",
-        events: ["agent.queue.update"],
-      },
-      socket,
-    );
-    targetedMessages.length = 0;
-
-    await session.handleMessage(
-      {
-        type: "agent.queue.enqueue.request",
-        requestId: "q-1",
-        agentId,
-        itemId: "item-1",
-        text: "queued from the phone",
-        intent: "queue",
-      },
-      socket,
-    );
-
-    const delivered = targetedMessages
-      .filter(({ source }) => source === socket)
-      .map(({ message }) => message);
-    const response = delivered.find(
-      (message) => message.type === "agent.queue.enqueue.response",
-    ) as Extract<SessionOutboundMessage, { type: "agent.queue.enqueue.response" }>;
-    expect(response.payload.requestId).toBe("q-1");
-    expect(response.payload.error).toBeNull();
-    expect(response.payload.queue?.items[0]).toMatchObject({
-      id: "item-1",
-      text: "queued from the phone",
-      intent: "queue",
-      deliveryState: "pending",
-    });
-
-    // The update is the subscribed, proof-carrying copy, asserted independently of the response.
-    const update = delivered.find((message) => message.type === "agent.queue.update") as Extract<
-      SessionOutboundMessage,
-      { type: "agent.queue.update" }
-    >;
-    expect(update.payload.items.map((item) => item.id)).toEqual(["item-1"]);
-    expect(update.payload.subscriptionId).toEqual(expect.any(String));
-  } finally {
-    rmSync(queueDir, { recursive: true, force: true });
-  }
-});
-
-test("agent.queue.update reaches only the capable sources that subscribed", async () => {
-  const agentId = "11111111-1111-4111-8111-111111111111";
-  const messages: SessionOutboundMessage[] = [];
-  const targetedMessages: Array<{ source: object; message: SessionOutboundMessage }> = [];
-  const { AgentQueueService } = await import("./agent-queue/service.js");
-  const { AgentQueueStore } = await import("./agent-queue/store.js");
-  const queueDir = mkdtempSync(join(tmpdir(), "session-queue-subscription-"));
-  try {
-    const queueService = new AgentQueueService({
-      store: new AgentQueueStore(queueDir),
-      agentManager: asAgentManager({}),
-      agentStorage: asAgentStorage({ get: vi.fn().mockResolvedValue(undefined) }),
-      logger: pino({ level: "silent" }),
-      sendPrompt: vi.fn(async () => ({})),
-    });
-    const session = createSessionForTest({
-      messages,
-      targetedMessages,
-      agentQueueService: queueService,
-      agentManager: {
-        listAgents: vi.fn(() => [{ id: agentId }]),
-        // Proven dependency for every enqueue path: without it the request answers with
-        // `rpc_error: createStub: "getAgent" was called but not stubbed` and no update is emitted.
-        getAgent: vi.fn(() => ({
-          id: agentId,
-          provider: "codex",
-          lifecycle: "idle",
-          pendingPermissions: new Set<string>(),
-        })),
-      },
-      agentStorage: {
-        get: vi.fn().mockResolvedValue(undefined),
-        list: vi.fn().mockResolvedValue([{ id: agentId, provider: "codex", cwd: "/tmp/x" }]),
-      },
-    });
-
-    const subscribed = {};
-    const unsubscribed = {};
-    const incapable = {};
-    const later = {};
-    for (const [index, source] of [subscribed, unsubscribed, incapable].entries()) {
-      session.updateClientCapabilities(
-        {
-          [CLIENT_CAPS.ownedSubscriptions]: true,
-          [CLIENT_CAPS.durableAgentQueue]: source !== incapable,
-        },
-        source,
-      );
-      if (source !== unsubscribed) {
-        await session.handleMessage(
-          {
-            type: "session.events.set_subscription.request",
-            requestId: `queue-subscription-${index}`,
-            events: ["agent.queue.update"],
-          },
-          source,
-        );
-      }
-    }
-
-    const enqueue = (requestId: string) =>
-      session.handleMessage({
-        type: "agent.queue.enqueue.request",
-        requestId,
-        agentId,
-        itemId: `item-${requestId}`,
-        text: `queued ${requestId}`,
-        intent: "queue",
-      });
-    const queueUpdates = () =>
-      targetedMessages.filter(({ message }) => message.type === "agent.queue.update");
-    // Read the subscribe acknowledgement before the list is cleared for the delivery assertions.
-    const acknowledgement = targetedMessages.find(
-      ({ source: owner, message }) =>
-        owner === subscribed &&
-        message.type === "session.events.set_subscription.response" &&
-        message.payload.requestId === "queue-subscription-0",
-    )?.message;
-    if (acknowledgement?.type !== "session.events.set_subscription.response") {
-      throw new Error("Missing queue-subscription-0 acknowledgement");
-    }
-    const subscribedSubscriptionId = acknowledgement.payload.subscriptionId;
-
-    // The owner principal is permitted to have these delivered; the queue update is not a
-    // privileged message that a narrower principal would be denied.
-    expect(
-      new SessionAuthorization(OWNER_PERMISSIONS).allowsOutbound({
-        type: "agent.queue.update",
-      } as SessionOutboundMessage),
-    ).toBe(true);
-
-    targetedMessages.length = 0;
-    await enqueue("q-1");
-    // Capability is not enough: only the source that asked for the selector hears the update, and
-    // neither the unsubscribed nor the incapable source does.
-    expect(queueUpdates().map(({ source }) => source)).toEqual([subscribed]);
-    const initialUpdate = queueUpdates().find(({ source }) => source === subscribed)?.message;
-    if (initialUpdate?.type !== "agent.queue.update") {
-      throw new Error("Missing emitted queue update for subscribed source");
-    }
-    expect(session.delivery.permits(subscribed, initialUpdate)).toBe(true);
-    expect(session.delivery.permits(unsubscribed, initialUpdate)).toBe(false);
-    expect(session.delivery.permits(incapable, initialUpdate)).toBe(false);
-
-    // Explicit release through the protocol, distinct from detaching a source: the subscription id
-    // from the subscribe response stops delivery while the source keeps its capability.
-    await session.handleMessage(
-      {
-        type: "subscription.release.request",
-        requestId: "queue-release",
-        subscriptionId: subscribedSubscriptionId,
-      },
-      subscribed,
-    );
-    targetedMessages.length = 0;
-    await enqueue("q-2");
-    expect(queueUpdates()).toEqual([]);
-    expect(session.delivery.permits(subscribed, initialUpdate)).toBe(false);
-
-    // A later source that subscribes joins without disturbing anyone else.
-    session.updateClientCapabilities(
-      { [CLIENT_CAPS.ownedSubscriptions]: true, [CLIENT_CAPS.durableAgentQueue]: true },
-      later,
-    );
-    await session.handleMessage(
-      {
-        type: "session.events.set_subscription.request",
-        requestId: "queue-subscription-later",
-        events: ["agent.queue.update"],
-      },
-      later,
-    );
-    targetedMessages.length = 0;
-    await enqueue("q-3");
-    expect(queueUpdates().map(({ source }) => source)).toEqual([later]);
-
-    // Downgrade: dropping the capability stops delivery, restoring it resumes.
-    session.updateClientCapabilities({ [CLIENT_CAPS.ownedSubscriptions]: true }, later);
-    targetedMessages.length = 0;
-    await enqueue("q-4");
-    expect(queueUpdates()).toEqual([]);
-    session.updateClientCapabilities(
-      { [CLIENT_CAPS.ownedSubscriptions]: true, [CLIENT_CAPS.durableAgentQueue]: true },
-      later,
-    );
-    targetedMessages.length = 0;
-    await enqueue("q-5");
-    expect(queueUpdates().map(({ source }) => source)).toEqual([later]);
-  } finally {
-    rmSync(queueDir, { recursive: true, force: true });
-  }
-});
-
-test("a legacy client receives the queue update through its capability alone", async () => {
-  const agentId = "11111111-1111-4111-8111-111111111111";
-  const messages: SessionOutboundMessage[] = [];
-  const targetedMessages: Array<{ source: object; message: SessionOutboundMessage }> = [];
-  const { AgentQueueService } = await import("./agent-queue/service.js");
-  const { AgentQueueStore } = await import("./agent-queue/store.js");
-  const queueDir = mkdtempSync(join(tmpdir(), "session-queue-legacy-"));
-  try {
-    const queueService = new AgentQueueService({
-      store: new AgentQueueStore(queueDir),
-      agentManager: asAgentManager({}),
-      agentStorage: asAgentStorage({ get: vi.fn().mockResolvedValue(undefined) }),
-      logger: pino({ level: "silent" }),
-      sendPrompt: vi.fn(async () => ({})),
-    });
-    const session = createSessionForTest({
-      messages,
-      targetedMessages,
-      agentQueueService: queueService,
-      agentManager: {
-        listAgents: vi.fn(() => [{ id: agentId }]),
-        // Same proven dependency as the subscribed case: the enqueue path resolves the agent.
-        getAgent: vi.fn(() => ({
-          id: agentId,
-          provider: "codex",
-          lifecycle: "idle",
-          pendingPermissions: new Set<string>(),
-        })),
-      },
-      agentStorage: {
-        get: vi.fn().mockResolvedValue(undefined),
-        list: vi.fn().mockResolvedValue([{ id: agentId, provider: "codex", cwd: "/tmp/x" }]),
-      },
-    });
-    // No ownedSubscriptions: this is the pre-owned-subscription client shape, so the update
-    // reaches it through the capability-gated broadcast lane instead of a subscription.
-    const legacyCapable = {};
-    const legacyIncapable = {};
-    session.updateClientCapabilities({ [CLIENT_CAPS.durableAgentQueue]: true }, legacyCapable);
-    session.updateClientCapabilities({}, legacyIncapable);
-
-    await session.handleMessage(
-      {
-        type: "agent.queue.enqueue.request",
-        requestId: "q-legacy",
-        agentId,
-        itemId: "item-legacy",
-        text: "queued from a legacy client",
-        intent: "queue",
-      },
-      legacyCapable,
-    );
-
-    const updates = targetedMessages.filter(({ message }) => message.type === "agent.queue.update");
-    expect(updates.map(({ source }) => source)).toEqual([legacyCapable]);
-    expect(updates[0]?.message).toMatchObject({
-      payload: { items: [expect.objectContaining({ id: "item-legacy" })] },
-    });
-  } finally {
-    rmSync(queueDir, { recursive: true, force: true });
-  }
-});
-
-test("a client without the durableAgentQueue capability never sees the queue broadcast", async () => {
-  const agentId = "11111111-1111-4111-8111-111111111111";
-  const messages: SessionOutboundMessage[] = [];
-  const { AgentQueueService } = await import("./agent-queue/service.js");
-  const { AgentQueueStore } = await import("./agent-queue/store.js");
-  const queueDir = mkdtempSync(join(tmpdir(), "session-queue-gate-"));
-  try {
-    const queueService = new AgentQueueService({
-      store: new AgentQueueStore(queueDir),
-      agentManager: asAgentManager({}),
-      agentStorage: asAgentStorage({ get: vi.fn().mockResolvedValue(undefined) }),
-      logger: pino({ level: "silent" }),
-      sendPrompt: vi.fn(async () => ({})),
-    });
-    const session = createSessionForTest({
-      messages,
-      agentQueueService: queueService,
-      agentManager: {
-        listAgents: vi.fn(() => [{ id: agentId }]),
-        // Proven dependency for the enqueue path, as in the subscribed case.
-        getAgent: vi.fn(() => ({
-          id: agentId,
-          provider: "codex",
-          lifecycle: "idle",
-          pendingPermissions: new Set<string>(),
-        })),
-      },
-      agentStorage: {
-        get: vi.fn().mockResolvedValue(undefined),
-        list: vi.fn().mockResolvedValue([{ id: agentId, provider: "codex", cwd: "/tmp/x" }]),
-      },
-    });
-
-    await session.handleMessage({
-      type: "agent.queue.enqueue.request",
-      requestId: "q-1",
-      agentId,
-      itemId: "item-1",
-      text: "hidden from old clients",
-      intent: "queue",
-    });
-
-    expect(messages.some((message) => message.type === "agent.queue.update")).toBe(false);
-    expect(messages.some((message) => message.type === "agent.queue.enqueue.response")).toBe(true);
-  } finally {
-    rmSync(queueDir, { recursive: true, force: true });
-  }
-});
-
-test("delete_agent_request removes the agent's queue through the lifecycle", async () => {
-  const agentId = "11111111-1111-4111-8111-111111111111";
-  const messages: SessionOutboundMessage[] = [];
-  const { AgentQueueService } = await import("./agent-queue/service.js");
-  const { AgentQueueStore } = await import("./agent-queue/store.js");
-  const queueDir = mkdtempSync(join(tmpdir(), "session-queue-delete-"));
-  try {
-    const queueService = new AgentQueueService({
-      store: new AgentQueueStore(queueDir),
-      agentManager: asAgentManager({}),
-      agentStorage: asAgentStorage({ get: vi.fn().mockResolvedValue(undefined) }),
-      logger: pino({ level: "silent" }),
-      sendPrompt: vi.fn(async () => ({})),
-    });
-    await queueService.enqueue({
-      agentId,
-      itemId: "item-1",
-      text: "queued",
-      intent: "queue",
-    });
-    const session = createSessionForTest({
-      messages,
-      agentQueueService: queueService,
-      agentManager: {
-        listAgents: vi.fn(() => []),
-        getAgent: vi.fn(() => null),
-        deleteAgentState: vi.fn(async () => {}),
-        flush: vi.fn(async () => {}),
-      },
-      agentStorage: {
-        get: vi.fn().mockResolvedValue({ id: agentId, provider: "codex", cwd: "/tmp/x" }),
-        list: vi.fn().mockResolvedValue([]),
-        remove: vi.fn(async () => {}),
-      },
-    });
-
-    await session.handleMessage({
-      type: "delete_agent_request",
-      agentId,
-      requestId: "del-1",
-    });
-
-    expect(messages.some((message) => message.type === "agent_deleted")).toBe(true);
-    expect((await queueService.list(agentId)).items).toEqual([]);
-  } finally {
-    rmSync(queueDir, { recursive: true, force: true });
-  }
 });
 
 test("deduplicates repeated command names in list_commands_response for live agents and drafts", async () => {

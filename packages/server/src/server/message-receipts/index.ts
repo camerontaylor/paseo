@@ -35,7 +35,20 @@ interface SendMessageInput {
    * Delivers the message. It awaits `beforeDispatch` immediately before the provider can receive
    * the message; a failure before that call proves nothing was submitted and leaves no receipt.
    */
-  send: (beforeDispatch: () => Promise<void>) => Promise<void>;
+  send: (beforeDispatch: () => Promise<void>) => Promise<"queued" | void>;
+}
+
+interface AcceptMessageInput {
+  agentId: string;
+  messageId: string;
+  request: unknown;
+  /** Saves the message with its new owner. */
+  admit: () => Promise<void>;
+}
+
+/** The identity `send` and `accept` compare a retried request against. */
+export function fingerprintRequest(request: unknown): string {
+  return digest(request);
 }
 
 /** Owns message delivery receipts; creation is owned by CreationService. */
@@ -59,6 +72,74 @@ export class MessageReceipts {
         if (this.pending.get(key) === result) this.pending.delete(key);
         if (input.attachment)
           this.sending.delete(`${input.agentId}\u0000${input.attachment.messageId}`);
+      })
+      .catch(() => undefined);
+    return result;
+  }
+
+  /**
+   * Hands a message to an owner that delivers it later. A delivered message is not handed over
+   * again, and no receipt is written until that owner calls `complete`.
+   */
+  accept(input: AcceptMessageInput): Promise<void> {
+    const key = digest(["send", input.agentId, input.messageId]);
+    const previous = this.pending.get(key);
+    const result = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(
+      async () => {
+        const existing = await readReceipt(path.join(this.directory, `${key}.json`));
+        if (!existing) {
+          await input.admit();
+          return;
+        }
+        if (existing.fingerprint !== digest(input.request)) {
+          throw new Error("agent_request_key_conflict");
+        }
+        if (existing.state === "completed" || existing.state === "removed") return;
+        // A provider may have accepted the message before its receipt was committed.
+        throw new Error("agent_request_outcome_unknown");
+      },
+    );
+    this.pending.set(key, result);
+    void result
+      .finally(() => {
+        if (this.pending.get(key) === result) this.pending.delete(key);
+      })
+      .catch(() => undefined);
+    return result;
+  }
+
+  /** Records the delivery of an accepted message, so a client's retry reads as done. */
+  complete(input: { agentId: string; messageId: string; fingerprint: string }): Promise<void> {
+    const key = digest(["send", input.agentId, input.messageId]);
+    const previous = this.pending.get(key);
+    const result = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(
+      async () => {
+        const file = path.join(this.directory, `${key}.json`);
+        const existing = await readReceipt(file);
+        const receipt = {
+          fingerprint: input.fingerprint,
+          agentId: input.agentId,
+          ...(existing?.messageId ? { messageId: existing.messageId } : {}),
+          ...(existing?.attachmentId ? { attachmentId: existing.attachmentId } : {}),
+          ...(existing?.voiceOwner ? { voiceOwner: existing.voiceOwner } : {}),
+          ...(existing?.createdAt ? { createdAt: existing.createdAt } : {}),
+        };
+        if (existing?.messageId && existing.messageId !== input.messageId) {
+          // Keep the logical speech identity after the queue's bounded drained-id
+          // window expires.
+          const logicalKey = digest(["send", input.agentId, existing.messageId]);
+          await writeJsonFileAtomic(path.join(this.directory, `${logicalKey}.json`), {
+            ...receipt,
+            state: "completed",
+          });
+        }
+        return writeJsonFileAtomic(file, { ...receipt, state: "completed" });
+      },
+    );
+    this.pending.set(key, result);
+    void result
+      .finally(() => {
+        if (this.pending.get(key) === result) this.pending.delete(key);
       })
       .catch(() => undefined);
     return result;
@@ -198,10 +279,11 @@ export class MessageReceipts {
         : {}),
     };
     let pending: Promise<void> | null = null;
-    await input.send(() => {
+    const outcome = await input.send(() => {
       pending ??= writeJsonFileAtomic(file, { ...receipt, state: "pending" });
       return pending;
     });
+    if (outcome === "queued") return;
     if (input.attachment && input.attachment.messageId !== input.messageId) {
       // Keep the logical speech identity after the queue's bounded drained-id
       // window expires. Write this before completing the attempt so a crash

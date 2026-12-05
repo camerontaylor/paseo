@@ -8,6 +8,7 @@ import type {
   ProviderEvent,
   ProviderInput,
   ProviderConnection,
+  ProviderPermissionResponse,
   ProviderPrompt,
 } from "@getpaseo/plugin/server/provider";
 import { jcodeCapabilities } from "./capabilities.js";
@@ -693,7 +694,10 @@ interface ReplayHarness {
   finish(): Promise<void>;
 }
 
-async function createHarness(fixture: Fixture): Promise<ReplayHarness> {
+async function createHarness(
+  fixture: Fixture,
+  options: { answerPermissions?: ProviderPermissionResponse } = {},
+): Promise<ReplayHarness> {
   const first = fixture.connections[0];
   if (!first) throw new Error(`${fixture.name} has no connection`);
   const probeScript = agentScriptFor(first, [], [], "probe");
@@ -724,7 +728,17 @@ async function createHarness(fixture: Fixture): Promise<ReplayHarness> {
     capabilities: [...ALL_PROVIDER_CAPABILITIES],
   });
   const events: ProviderEvent[] = [];
-  connection.onEvent((event) => events.push(event));
+  connection.onEvent((event) => {
+    events.push(event);
+    const answer = options.answerPermissions;
+    if (event.type !== "session.permission" || answer === undefined) return;
+    void connection.send({
+      type: "session.permission",
+      sessionId: event.sessionId,
+      permissionId: event.request.id,
+      response: answer,
+    });
+  });
   return {
     connection,
     events,
@@ -1825,9 +1839,9 @@ describe("08 negotiation-legacy", () => {
 // ---------------------------------------------------------------------------
 
 describe("09 elicitation-form", () => {
-  it("answers an unsupported client request without fabricating consent and finishes the turn", async () => {
+  it("surfaces each form to the host and answers with the host's decline, never the scripted accept", async () => {
     const fixture = loadFixture("09-elicitation-form-v1.jsonl");
-    const harness = await createHarness(fixture);
+    const harness = await createHarness(fixture, { answerPermissions: { behavior: "deny" } });
     try {
       const connection = fixture.connections[0]!;
       const session = connectionAnchors(connection).opens[0]!;
@@ -1858,10 +1872,20 @@ describe("09 elicitation-form", () => {
       ]);
       expect(agent.agentResponses).toHaveLength(2);
       for (const response of agent.agentResponses) {
-        // Paseo does not advertise form elicitation, so it must not answer
-        // with the corpus client's scripted accept payload.
-        expect("error" in response).toBe(true);
-        expect(response).not.toMatchObject({ result: { action: "accept" } });
+        // The advertisement is what makes the agent ask; the answer is the
+        // host's, never the corpus client's scripted accept payload.
+        expect("error" in response).toBe(false);
+        expect(response).toMatchObject({ result: { action: "decline" } });
+      }
+      const questions = eventsOf(harness.events, "session.permission").map(
+        (event) => event.request,
+      );
+      expect(questions).toHaveLength(2);
+      for (const request of questions) {
+        expect(request).toMatchObject({ kind: "question", name: "applet" });
+        expect(request.input?.questions).toEqual([
+          expect.objectContaining({ header: expect.any(String) }),
+        ]);
       }
       expect(assistantText(harness.events)).toContain("form-finished");
       const toolItems = eventsOf(harness.events, "timeline.item")

@@ -48,6 +48,7 @@ import type {
 } from "./terminal-manager.js";
 import {
   classifyTerminalWorkerProtocol,
+  isUnsupportedForWorkerProtocol,
   TERMINAL_WORKER_PROTOCOL_VERSION,
   type TerminalWorkerProtocolFit,
 } from "./terminal-worker-protocol.js";
@@ -266,6 +267,10 @@ export function createWorkerTerminalManager(
       session: undefined as unknown as TerminalSession,
     };
 
+    const supportsCommandDispatch =
+      managerOptions.protocolVersion === undefined ||
+      managerOptions.protocolVersion === TERMINAL_WORKER_PROTOCOL_VERSION;
+
     const session: TerminalSession = {
       get createdAt() {
         return record.state.createdAt;
@@ -282,11 +287,13 @@ export function createWorkerTerminalManager(
       get workspaceId() {
         return record.info.workspaceId;
       },
-      supportsCommandDispatch:
-        managerOptions.protocolVersion === undefined ||
-        managerOptions.protocolVersion === TERMINAL_WORKER_PROTOCOL_VERSION,
+      supportsCommandDispatch,
       send(message: ClientMessage): void {
-        if (message.type === "command" && managerOptions.protocolVersion === 5) {
+        const workerProtocolVersion = worker.protocolVersion ?? TERMINAL_WORKER_PROTOCOL_VERSION;
+        if (isUnsupportedForWorkerProtocol({ type: "send", message }, workerProtocolVersion)) {
+          return;
+        }
+        if (message.type === "command" && !supportsCommandDispatch) {
           throw new Error("Managed commands require a current terminal worker");
         }
         if (message.type === "resize") {
@@ -294,6 +301,11 @@ export function createWorkerTerminalManager(
             ...record.state,
             rows: message.rows,
             cols: message.cols,
+          };
+        } else if (message.type === "palette") {
+          record.state = {
+            ...record.state,
+            defaultColors: message.defaultColors,
           };
         }
         sendBestEffortRequest({ type: "send", terminalId: record.info.id, message });
@@ -362,6 +374,9 @@ export function createWorkerTerminalManager(
           rows: record.state.rows,
           cols: record.state.cols,
         };
+      },
+      getDefaultColors() {
+        return record.state.defaultColors;
       },
       hasOutput(): boolean {
         return record.state.hasOutput;
