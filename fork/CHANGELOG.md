@@ -253,6 +253,25 @@ Upstream's `provider-account-discovery` test is deleted. It asserted the
 helper is gone: configured providers are discovered as their own scopes through
 `providerEnvironments`, which `usage-sources/index.test.ts` already pins.
 
+**Restored what the third CI round caught.** Two fork carries survived the merge
+as declarations with nothing behind them, and both only failed far from the file
+that looked wrong.
+
+- `acp-agent.ts` kept upstream's `ACP agent process exited unexpectedly` log but
+  placed it inside the foreground-turn branch. An idle child's death then logged
+  nothing, and upstream's `acp-child-exit-recovery` e2e waits for that line
+  before it sends the next message. The warning is back above the branch, with
+  `idle` still in the payload.
+- **The projection byte budget had no consumer.** Upstream's owned timeline
+  replaced `agent-timeline-store.ts`, so `AgentTimelineFetchOptions.byteBudget`
+  stayed declared and `session.ts` stayed a caller while nothing read it: a page
+  was the 200-item default whatever it weighed, and upstream's routed 50 MiB
+  timeline test saw the whole history in one page (`hasOlder` false). The budget
+  lives in `timeline/internal/fetch-page.ts` now, the contract both the memory
+  and sqlite backends share: it shrinks the projected limit until the selected
+  page fits `largestFittingProjectedLimit`, which is also what keeps a page under
+  a relay client's cap. An absent budget keeps upstream's item paging untouched.
+
 ## 0.17.4 base decision — 2026-11-25
 
 Merge upstream `v0.17.4` (`2b3559b10`: upstream main `1fea66215` plus four

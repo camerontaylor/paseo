@@ -4296,11 +4296,13 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         return;
       }
       const foregroundTurnId = this.activeForegroundTurnId;
+      // The death of an idle agent is logged too: the next message has to reopen a process,
+      // and that is the line the operator uses to explain why.
+      this.logger.warn(
+        { pid: child.pid, code, signal, idle: !foregroundTurnId },
+        "ACP agent process exited unexpectedly",
+      );
       if (foregroundTurnId) {
-        this.logger.warn(
-          { pid: child.pid, code, signal, idle: !foregroundTurnId },
-          "ACP agent process exited unexpectedly",
-        );
         this.synthesizeCanceledToolCalls();
         this.finishTurn(foregroundTurnId, {
           type: "turn_failed",
