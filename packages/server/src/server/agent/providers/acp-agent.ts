@@ -3,7 +3,7 @@ import { ACPProviderOptionsSchema } from "./acp-options.js";
 import { applyProviderOptionsPatch } from "../option-controls.js";
 import { assertChangesAreLive } from "../provider-options.js";
 import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import { homedir } from "node:os";
@@ -11,6 +11,8 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 
+import type { ProviderCatalogRefreshMode } from "@getpaseo/plugin/server/provider";
+import { resolveDaemonVersion } from "../../daemon-version.js";
 import { terminateWithTreeKill } from "../../../utils/tree-kill.js";
 import type { ProcessTerminator } from "../../../utils/tree-kill.js";
 import type {
@@ -118,6 +120,7 @@ import {
   resolveDefaultAgentCreateConfig,
 } from "../create-agent-mode.js";
 import { importSessionFromPersistence } from "../provider-session-import.js";
+import { StaleProviderSessionError } from "../stale-provider-session-error.js";
 import {
   checkProviderLaunchAvailable,
   createProviderEnv,
@@ -196,6 +199,9 @@ function isACPInvalidParams(error: unknown): boolean {
 }
 
 function extractACPErrorDataMessage(data: unknown): string | null {
+  if (typeof data === "string") {
+    return data.trim() || null;
+  }
   if (!isRecord(data)) {
     return null;
   }
@@ -349,6 +355,8 @@ const ACP_PROVIDER_TERMINATION = {
   forceTimeoutMs: 2_000,
   spareDetachedOnForce: true,
 } as const;
+const ACP_INTERRUPT_GRACE_MS = 10_000;
+const ACP_INTERRUPT_KILL_GRACE_MS = 2_000;
 const ACP_IMPORT_HISTORY_LOAD_TIMEOUT_MS = 30_000;
 const ACP_IMPORT_HISTORY_BUDGET_MS = 60_000;
 
@@ -521,6 +529,8 @@ interface ACPAgentClientOptions {
   extensionCommandsParser?: ACPExtensionCommandsParser;
   waitForInitialCommands?: boolean;
   initialCommandsWaitTimeoutMs?: number;
+  interruptGraceMs?: number;
+  interruptKillGraceMs?: number;
   terminateProcess?: ProcessTerminator;
   now?: () => number;
 }
@@ -556,8 +566,12 @@ export interface ACPAgentSessionOptions {
   configuredModelIds?: readonly string[];
   agentId?: string;
   launchEnv?: Record<string, string>;
+  /** Start the agent, and every terminal it asks for, as `[...wrap, command, ...args]`. */
+  wrap?: AgentLaunchContext["wrap"];
   waitForInitialCommands?: boolean;
   initialCommandsWaitTimeoutMs?: number;
+  interruptGraceMs?: number;
+  interruptKillGraceMs?: number;
   terminateProcess?: ProcessTerminator;
 }
 
@@ -568,12 +582,14 @@ export interface SpawnedACPProcess {
   stderrChunks?: string[];
 }
 
-type UninitializedACPProcess = Omit<SpawnedACPProcess, "initialize"> & {
+type ACPProbeProcess = SpawnedACPProcess & { ownsProcessGroup?: boolean };
+type UninitializedACPProcess = Omit<ACPProbeProcess, "initialize"> & {
   initialize?: InitializeResponse;
 };
 
 interface ACPProcessTransport {
   child: ChildProcessWithoutNullStreams;
+  ownsProcessGroup?: boolean;
   connection: ClientSideConnection;
   stderrChunks: string[];
   spawnReady: Promise<void>;
@@ -1051,8 +1067,22 @@ function isACPCreateConfigUnattended(input: AgentCreateConfigUnattendedInput): b
   );
 }
 
+let cachedAcpClientInfo: { name: string; title: string; version: string } | null = null;
+
+function resolveAcpClientInfo(): { name: string; title: string; version: string } {
+  if (!cachedAcpClientInfo) {
+    cachedAcpClientInfo = {
+      name: "paseo",
+      title: "Paseo",
+      version: resolveDaemonVersion(import.meta.url),
+    };
+  }
+  return cachedAcpClientInfo;
+}
+
 export class ACPAgentClient implements AgentClient {
   readonly provider: string;
+  readonly catalogRefresh: ProviderCatalogRefreshMode = "on_demand";
   private readonly usageProvider?: string;
   readonly capabilities: AgentCapabilityFlags;
   // session/load reports the loaded session's model and thinking option.
@@ -1090,6 +1120,8 @@ export class ACPAgentClient implements AgentClient {
   ) => Promise<void>;
   private readonly waitForInitialCommands: boolean;
   private readonly initialCommandsWaitTimeoutMs: number;
+  private readonly interruptGraceMs?: number;
+  private readonly interruptKillGraceMs?: number;
   private readonly extensionCommandsParser?: ACPExtensionCommandsParser;
   private readonly importPromptCache = new Map<string, ACPImportPromptCacheEntry>();
   private readonly now: () => number;
@@ -1121,6 +1153,8 @@ export class ACPAgentClient implements AgentClient {
     this.thinkingOptionWriter = options.thinkingOptionWriter;
     this.waitForInitialCommands = options.waitForInitialCommands ?? false;
     this.initialCommandsWaitTimeoutMs = options.initialCommandsWaitTimeoutMs ?? 1500;
+    this.interruptGraceMs = options.interruptGraceMs;
+    this.interruptKillGraceMs = options.interruptKillGraceMs;
     this.extensionCommandsParser = options.extensionCommandsParser;
     this.now = options.now ?? Date.now;
   }
@@ -1160,9 +1194,13 @@ export class ACPAgentClient implements AgentClient {
         configuredModelIds: options?.configuredModelIds,
         agentId: launchContext?.agentId,
         launchEnv: launchContext?.env,
+        wrap: launchContext?.wrap,
         extensionCommandsParser: this.extensionCommandsParser,
         waitForInitialCommands: this.waitForInitialCommands,
         initialCommandsWaitTimeoutMs: this.initialCommandsWaitTimeoutMs,
+        interruptGraceMs: this.interruptGraceMs,
+        interruptKillGraceMs: this.interruptKillGraceMs,
+        terminateProcess: this.terminateProcess,
       },
     );
     await session.initializeNewSession();
@@ -1232,9 +1270,13 @@ export class ACPAgentClient implements AgentClient {
       configuredModelIds: options?.configuredModelIds,
       agentId: launchContext?.agentId,
       launchEnv: launchContext?.env,
+      wrap: launchContext?.wrap,
       extensionCommandsParser: this.extensionCommandsParser,
       waitForInitialCommands: this.waitForInitialCommands,
       initialCommandsWaitTimeoutMs: this.initialCommandsWaitTimeoutMs,
+      interruptGraceMs: this.interruptGraceMs,
+      interruptKillGraceMs: this.interruptKillGraceMs,
+      terminateProcess: this.terminateProcess,
     });
     await session.initializeResumedSession();
     return session;
@@ -1379,46 +1421,72 @@ export class ACPAgentClient implements AgentClient {
     options?: ListImportableSessionsOptions,
   ): Promise<ImportableProviderSession[]> {
     const history = new ACPImportHistoryCollector();
+    const signal = options?.signal ?? new AbortController().signal;
+    signal.throwIfAborted();
     const probe = await this.spawnProcess(PROBE_ENV, {
+      signal,
+      deferCleanupOnError: true,
+      ownsProcessGroup: true,
       client: this.buildProbeClient((params) => history.accept(params)),
     });
     try {
-      if (!probe.initialize.agentCapabilities?.sessionCapabilities?.list) {
-        return [];
-      }
-
-      const sessions: ImportableProviderSession[] = [];
-      const resultLimit = options?.limit ?? Number.POSITIVE_INFINITY;
-      const scanLimit = Math.min(options?.scanLimit ?? 500, 500);
-      const canLoadHistory = probe.initialize.agentCapabilities.loadSession === true;
-      const historyDeadline = this.now() + ACP_IMPORT_HISTORY_BUDGET_MS;
-      let scanned = 0;
-      let cursor: string | null | undefined;
-      for (;;) {
-        const page: ListSessionsResponse = await this.runACPRequest(() =>
-          probe.connection.listSessions(acpSessionListRequest(cursor, options?.cwd)),
-        );
-        for (const session of page.sessions) {
-          if (scanned >= scanLimit || sessions.length >= resultLimit) break;
-          scanned += 1;
-          const descriptor = await this.describeImportableSession(
-            probe,
-            history,
-            session,
-            canLoadHistory,
-            historyDeadline,
-          );
-          if (descriptor) sessions.push(descriptor);
-        }
-        cursor = page.nextCursor ?? null;
-        if (!cursor) break;
-        if (scanned >= scanLimit || sessions.length >= resultLimit) break;
-      }
-
-      return sessions;
+      return await this.listImportableSessionsFromProbe(probe, history, options, signal);
     } finally {
-      await this.closeProbe(probe);
+      if (signal.aborted) {
+        await this.closeProbe(probe);
+      } else {
+        this.finishListingProbeCleanup(this.closeProbe(probe));
+      }
     }
+  }
+
+  private async listImportableSessionsFromProbe(
+    probe: SpawnedACPProcess,
+    history: ACPImportHistoryCollector,
+    options: ListImportableSessionsOptions | undefined,
+    signal: AbortSignal,
+  ): Promise<ImportableProviderSession[]> {
+    signal.throwIfAborted();
+    if (!probe.initialize.agentCapabilities?.sessionCapabilities?.list) {
+      return [];
+    }
+
+    const sessions: ImportableProviderSession[] = [];
+    const resultLimit = options?.limit ?? Number.POSITIVE_INFINITY;
+    const scanLimit = Math.min(options?.scanLimit ?? 500, 500);
+    const canLoadHistory = probe.initialize.agentCapabilities.loadSession === true;
+    const historyDeadline = this.now() + ACP_IMPORT_HISTORY_BUDGET_MS;
+    let scanned = 0;
+    let cursor: string | null | undefined;
+    for (;;) {
+      signal.throwIfAborted();
+      const page: ListSessionsResponse = await raceProviderRefreshAbort(
+        signal,
+        this.runACPRequest(() =>
+          probe.connection.listSessions(acpSessionListRequest(cursor, options?.cwd)),
+        ),
+      );
+      for (const session of page.sessions) {
+        signal.throwIfAborted();
+        if (scanned >= scanLimit || sessions.length >= resultLimit) break;
+        scanned += 1;
+        const descriptor = await this.describeImportableSession(
+          probe,
+          history,
+          session,
+          canLoadHistory,
+          historyDeadline,
+          signal,
+        );
+        if (descriptor) sessions.push(descriptor);
+      }
+      cursor = page.nextCursor ?? null;
+      if (!cursor) break;
+      if (scanned >= scanLimit || sessions.length >= resultLimit) break;
+    }
+
+    signal.throwIfAborted();
+    return sessions;
   }
 
   private async describeImportableSession(
@@ -1427,9 +1495,10 @@ export class ACPAgentClient implements AgentClient {
     session: ListSessionsResponse["sessions"][number],
     canLoadHistory: boolean,
     historyDeadline: number,
+    signal: AbortSignal,
   ): Promise<ImportableProviderSession | null> {
     const loadedPreviews = canLoadHistory
-      ? await this.loadImportPromptPreviews(probe, history, session, historyDeadline)
+      ? await this.loadImportPromptPreviews(probe, history, session, historyDeadline, signal)
       : null;
     if (loadedPreviews?.hasConversation === false) return null;
     return {
@@ -1447,7 +1516,9 @@ export class ACPAgentClient implements AgentClient {
     history: ACPImportHistoryCollector,
     session: ListSessionsResponse["sessions"][number],
     historyDeadline: number,
+    signal: AbortSignal,
   ): Promise<ACPImportPromptPreviews | null> {
+    signal.throwIfAborted();
     const updatedAt = session.updatedAt ?? null;
     const cached = this.importPromptCache.get(session.sessionId);
     if (updatedAt !== null && cached?.updatedAt === updatedAt) {
@@ -1465,12 +1536,15 @@ export class ACPAgentClient implements AgentClient {
     history.begin(session.sessionId);
     try {
       await withTimeout(
-        this.runACPRequest(() =>
-          probe.connection.loadSession({
-            sessionId: session.sessionId,
-            cwd: session.cwd,
-            mcpServers: [],
-          }),
+        raceProviderRefreshAbort(
+          signal,
+          this.runACPRequest(() =>
+            probe.connection.loadSession({
+              sessionId: session.sessionId,
+              cwd: session.cwd,
+              mcpServers: [],
+            }),
+          ),
         ),
         loadTimeoutMs,
         `ACP import history load timed out after ${loadTimeoutMs}ms`,
@@ -1482,13 +1556,16 @@ export class ACPAgentClient implements AgentClient {
       return previews;
     } catch (error) {
       history.discard(session.sessionId);
+      signal.throwIfAborted();
       this.logger.debug(
         { err: error, sessionId: session.sessionId },
         "ACP import history load failed; keeping the session visible",
       );
       return null;
     } finally {
-      await this.closeLoadedSession(probe, session.sessionId, historyDeadline);
+      if (!signal.aborted) {
+        await this.closeLoadedSession(probe, session.sessionId, historyDeadline, signal);
+      }
     }
   }
 
@@ -1496,6 +1573,7 @@ export class ACPAgentClient implements AgentClient {
     probe: SpawnedACPProcess,
     sessionId: string,
     historyDeadline: number,
+    signal: AbortSignal,
   ): Promise<void> {
     if (!probe.initialize.agentCapabilities?.sessionCapabilities?.close) return;
     const remainingMs = historyDeadline - this.now();
@@ -1503,11 +1581,12 @@ export class ACPAgentClient implements AgentClient {
     const closeTimeoutMs = Math.min(ACP_PROBE_CLOSE_TIMEOUT_MS, remainingMs);
     try {
       await withTimeout(
-        probe.connection.unstable_closeSession({ sessionId }),
+        raceProviderRefreshAbort(signal, probe.connection.unstable_closeSession({ sessionId })),
         closeTimeoutMs,
         `ACP loaded session/close timed out after ${closeTimeoutMs}ms`,
       );
     } catch (error) {
+      signal.throwIfAborted();
       this.logger.debug({ err: error, sessionId }, "ACP loaded session close failed");
     }
   }
@@ -1519,6 +1598,64 @@ export class ACPAgentClient implements AgentClient {
       context,
       resumeSession: this.resumeSession.bind(this),
     });
+  }
+
+  async getCatalogCacheKey(_options: FetchCatalogOptions): Promise<string> {
+    const env = createProviderEnv({ runtimeSettings: this.runtimeSettings });
+    const sortedEnv = Object.entries(env).sort(([a], [b]) => a.localeCompare(b));
+    let command: string;
+    let args: string[];
+    try {
+      const prefix = await resolveProviderLaunch({
+        commandConfig: this.runtimeSettings?.command,
+        defaultBinary: this.defaultCommand[0],
+      });
+      const resolvedArgs =
+        prefix.source === "override"
+          ? prefix.args
+          : [...prefix.args, ...this.defaultCommand.slice(1)];
+      const availability = await checkProviderLaunchAvailable(
+        {
+          ...prefix,
+          env,
+        },
+        undefined,
+        { probe: false },
+      );
+      command = availability.resolvedPath
+        ? path.resolve(availability.resolvedPath)
+        : `unresolved:${prefix.command}`;
+      args = resolvedArgs;
+    } catch {
+      command = `unresolved:${this.defaultCommand[0]}`;
+      args = this.defaultCommand.slice(1);
+    }
+    return createHash("sha256")
+      .update(JSON.stringify(["acp:global/1", command, args, sortedEnv]))
+      .digest("hex");
+  }
+
+  async getCatalogBinaryFingerprint(_options: FetchCatalogOptions): Promise<string | undefined> {
+    try {
+      const env = createProviderEnv({ runtimeSettings: this.runtimeSettings });
+      const prefix = await resolveProviderLaunch({
+        commandConfig: this.runtimeSettings?.command,
+        defaultBinary: this.defaultCommand[0],
+      });
+      const availability = await checkProviderLaunchAvailable(
+        {
+          ...prefix,
+          env,
+        },
+        undefined,
+        { probe: false },
+      );
+      if (!availability.resolvedPath) return undefined;
+      const info = await fs.stat(path.resolve(availability.resolvedPath));
+      return `${info.mtimeMs}:${info.size}`;
+    } catch {
+      return undefined;
+    }
   }
 
   async isAvailable(): Promise<boolean> {
@@ -1537,41 +1674,90 @@ export class ACPAgentClient implements AgentClient {
       providerOptions?: Record<string, unknown>;
       onSpawned?: (probe: UninitializedACPProcess) => void;
       client?: ACPClient;
+      signal?: AbortSignal;
+      deferCleanupOnError?: boolean;
+      ownsProcessGroup?: boolean;
     },
-  ): Promise<SpawnedACPProcess> {
+  ): Promise<ACPProbeProcess> {
     const configuredOptions = ACPProviderOptionsSchema.parse(options?.providerOptions ?? {});
-    const transport = await this.spawnTransport(launchEnv, options?.client);
-    const probe: UninitializedACPProcess = {
-      child: transport.child,
-      connection: transport.connection,
-      stderrChunks: transport.stderrChunks,
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    let transport: ACPProcessTransport | undefined;
+    let closePromise: Promise<void> | undefined;
+    const closeTransport = (): Promise<void> => {
+      if (!transport) return Promise.resolve();
+      closePromise ??= terminateChildProcess(transport, 2_000, this.terminateProcess);
+      return closePromise;
     };
-    options?.onSpawned?.(probe);
     try {
-      const initialize = await this.initializeTransport(
-        transport,
-        options?.initializeTimeoutMs,
-        configuredOptions.clientCapabilities,
+      const spawned = await raceProviderRefreshAbort(
+        signal,
+        this.spawnTransport(launchEnv, options?.client, options?.ownsProcessGroup).then(
+          async (spawnedTransport) => {
+            transport = spawnedTransport;
+            // Cancellation can close the process before initialize observes its failure.
+            void spawnedTransport.processError.catch(() => undefined);
+            if (signal?.aborted) {
+              await closeTransport();
+              signal.throwIfAborted();
+            }
+            return spawnedTransport;
+          },
+        ),
       );
-      const initializedProbe: SpawnedACPProcess = {
+      const probe: UninitializedACPProcess = {
+        child: spawned.child,
+        ownsProcessGroup: spawned.ownsProcessGroup,
+        connection: spawned.connection,
+        stderrChunks: spawned.stderrChunks,
+      };
+      options?.onSpawned?.(probe);
+      signal?.throwIfAborted();
+      const initialize = await raceProviderRefreshAbort(
+        signal,
+        this.initializeTransport(
+          spawned,
+          options?.initializeTimeoutMs,
+          configuredOptions.clientCapabilities,
+        ),
+      );
+      const initializedProbe: ACPProbeProcess = {
         ...probe,
         initialize,
       };
       probe.initialize = initialize;
       return initializedProbe;
     } catch (error) {
-      await terminateChildProcess(transport.child, 2_000, this.terminateProcess);
+      const cleanup = closeTransport();
+      if (options?.deferCleanupOnError && !signal?.aborted) {
+        this.finishListingProbeCleanup(cleanup);
+      } else {
+        await cleanup;
+      }
       throw error;
     }
+  }
+
+  private finishListingProbeCleanup(cleanup: Promise<void>): void {
+    // Deliver the provider's result while its probe finishes shutting down.
+    void cleanup.catch((error) => {
+      this.logger.warn(
+        { err: error, provider: this.provider },
+        "Failed to close ACP listing probe",
+      );
+    });
   }
 
   protected async spawnTransport(
     launchEnv?: Record<string, string>,
     client: ACPClient = this.buildProbeClient(),
+    ownsProcessGroup = false,
   ): Promise<ACPProcessTransport> {
     const { command, args } = await this.resolveLaunchCommand();
+    const detached = ownsProcessGroup && process.platform !== "win32";
     const child = spawnProcess(command, args, {
       cwd: process.cwd(),
+      detached,
       ...createProviderEnvSpec({
         runtimeSettings: this.runtimeSettings,
         overlays: [launchEnv],
@@ -1601,6 +1787,7 @@ export class ACPAgentClient implements AgentClient {
 
     return {
       child,
+      ownsProcessGroup: detached,
       connection,
       stderrChunks,
       spawnReady: spawnReadyPromise,
@@ -1631,7 +1818,7 @@ export class ACPAgentClient implements AgentClient {
               this.clientCapabilityMeta,
               clientCapabilities ?? this.clientCapabilities,
             ),
-            clientInfo: { name: "Paseo", version: "dev" },
+            clientInfo: resolveAcpClientInfo(),
           }),
           transport.processError,
           ...(initializeTimeoutPromise ? [initializeTimeoutPromise] : []),
@@ -1684,7 +1871,7 @@ export class ACPAgentClient implements AgentClient {
     } catch (error) {
       this.logger.debug({ err: error, sessionId }, "ACP probe closeSession failed during cleanup");
     } finally {
-      await terminateChildProcess(probe.child, 2_000, this.terminateProcess);
+      await terminateChildProcess(probe, 2_000, this.terminateProcess);
     }
   }
 
@@ -1975,7 +2162,7 @@ function createDeferred<T>(): Deferred<T> {
 
 export class ACPAgentSession implements AgentSession, ACPClient {
   readonly provider: string;
-  readonly capabilities: AgentCapabilityFlags;
+  private readonly baseCapabilities: AgentCapabilityFlags;
 
   protected readonly logger: Logger;
   private readonly runtimeSettings?: ProviderRuntimeSettings;
@@ -2007,6 +2194,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   ) => Promise<void>;
   private readonly agentId?: string;
   private readonly launchEnv?: Record<string, string>;
+  private readonly wrap?: AgentLaunchContext["wrap"];
   private readonly usageProvider?: string;
   private readonly usageSessionKey = randomUUID();
   private readonly harnessEnvironment: Record<string, string>;
@@ -2059,18 +2247,29 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private stop: ACPStopRecord | null = null;
   private connectionRevision = 0;
   private connectionDeathSignal: AbortSignal | null = null;
+  private activeTurn: {
+    turnId: string;
+    settled: Promise<void>;
+    resolveSettled: () => void;
+  } | null = null;
+  private retiringForInterrupt = false;
+  private retiredAfterInterrupt = false;
   private fallbackAssistantMessageId: string | null = null;
   private closed = false;
   private historyPending = false;
   private historyRuntimeReleased = false;
   private replayingHistory = false;
   private bootstrapThreadEventPending = false;
+  private readonly interruptGraceMs: number;
+  private readonly interruptKillGraceMs: number;
   private readonly terminateProcess: ProcessTerminator;
 
   constructor(config: AgentSessionConfig, options: ACPAgentSessionOptions) {
     this.provider = options.provider;
+    this.interruptGraceMs = options.interruptGraceMs ?? ACP_INTERRUPT_GRACE_MS;
+    this.interruptKillGraceMs = options.interruptKillGraceMs ?? ACP_INTERRUPT_KILL_GRACE_MS;
     this.terminateProcess = options.terminateProcess ?? terminateWithTreeKill;
-    this.capabilities = options.capabilities;
+    this.baseCapabilities = { ...options.capabilities };
     this.logger = options.logger.child({ module: "agent", provider: options.provider });
     this.runtimeSettings = options.runtimeSettings;
     this.defaultCommand = options.defaultCommand;
@@ -2090,6 +2289,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     this.availableModes = options.defaultModes;
     this.agentId = options.agentId;
     this.launchEnv = options.launchEnv;
+    this.wrap = options.wrap;
     this.usageProvider = options.usageProvider;
     this.harnessEnvironment = createProviderEnv({
       runtimeSettings: options.runtimeSettings,
@@ -2136,6 +2336,15 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   /** One-key read-only view of the launch environment. Never exposes the object. */
   protected getLaunchEnv(name: string): string | undefined {
     return this.launchEnv?.[name];
+  }
+
+  get capabilities(): AgentCapabilityFlags {
+    return {
+      ...this.baseCapabilities,
+      supportsHttpMcpServers:
+        this.baseCapabilities.supportsMcpServers &&
+        this.agentCapabilities?.mcpCapabilities?.http !== false,
+    };
   }
 
   get id(): string | null {
@@ -2255,6 +2464,12 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     this.settleCommandsReady();
   }
 
+  private canResumeSession(): boolean {
+    return Boolean(
+      this.agentCapabilities?.loadSession || this.agentCapabilities?.sessionCapabilities?.resume,
+    );
+  }
+
   private async closeAfterInitializationFailure(error: unknown): Promise<never> {
     try {
       await this.close();
@@ -2311,14 +2526,17 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): Promise<{ turnId: string }> {
-    if (this.closed) {
-      throw new Error(`${this.provider} session is closed`);
-    }
+    this.assertSessionUsable();
     if (!this.connection || !this.sessionId) {
       throw new Error(`${this.provider} session is not initialized`);
     }
     if (this.connection.signal.aborted) {
-      throw new Error(describeACPDisconnect(this.child));
+      const disconnect = describeACPDisconnect(this.child);
+      // The caller reopens a resumable session from persistence, on a new process.
+      if (this.canResumeSession()) {
+        throw new StaleProviderSessionError(this.sessionId, `after ${disconnect}`);
+      }
+      throw new Error(disconnect);
     }
 
     const staging = this.stageAdmission();
@@ -2341,6 +2559,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       const foregroundTurnId: string = turnId;
       const messageId = options?.clientMessageId ?? randomUUID();
       this.activeForegroundTurnId = foregroundTurnId;
+      this.activeTurn = this.createActiveTurnWaiter(foregroundTurnId);
       this.fallbackAssistantMessageId = null;
       this.submittedUserMessageTurnId = null;
       this.emitBootstrapThreadEvent();
@@ -2362,10 +2581,24 @@ export class ACPAgentSession implements AgentSession, ACPClient {
           prompt: toACPContentBlocks(prompt),
         })
         .then((response) => {
+          if (
+            this.closed ||
+            this.retiringForInterrupt ||
+            this.activeForegroundTurnId !== foregroundTurnId
+          ) {
+            return;
+          }
           this.handlePromptResponse(response, foregroundTurnId);
           return;
         })
         .catch((error) => {
+          if (
+            this.closed ||
+            this.retiringForInterrupt ||
+            this.activeForegroundTurnId !== foregroundTurnId
+          ) {
+            return;
+          }
           const summary = summarizeACPRequestError(error);
           this.finishTurn(foregroundTurnId, {
             type: "turn_failed",
@@ -2397,7 +2630,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         signal: AbortSignal.timeout(ACP_DISCONNECT_EXIT_GRACE_MS),
       }).catch(() => undefined);
     }
-    if (this.closed || this.activeForegroundTurnId !== turnId) {
+    if (this.closed || this.retiringForInterrupt || this.activeForegroundTurnId !== turnId) {
       return;
     }
     this.synthesizeCanceledToolCalls();
@@ -2980,6 +3213,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async setMode(modeId: string): Promise<void> {
+    this.assertSessionUsable();
     if (!this.connection || !this.sessionId) {
       throw new Error("ACP session not initialized");
     }
@@ -3009,6 +3243,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       this.currentMode = providerResult.currentModeId ?? modeId;
       if (providerResult.configOptions) {
         this.configOptions = this.transformConfigOptions(providerResult.configOptions);
+        this.syncThinkingAfterModeChange();
       }
       this.availableModes = this.modesFromConfig().modes;
       this.pushEvent({
@@ -3090,6 +3325,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       requestedValue: modeId,
       label: "mode",
     });
+    this.syncThinkingAfterModeChange();
     this.reportFeatureChanges(before);
     this.availableModes = this.modesFromConfig().modes;
     this.pushEvent({
@@ -3097,6 +3333,17 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       provider: this.provider,
       currentModeId: this.currentMode,
       availableModes: [...this.availableModes],
+    });
+  }
+
+  private syncThinkingAfterModeChange(): void {
+    const level = deriveCurrentConfigValue(this.configOptions, "thought_level");
+    if (level === null || level === this.thinkingOptionId) return;
+    this.thinkingOptionId = level;
+    this.pushEvent({
+      type: "thinking_option_changed",
+      provider: this.provider,
+      thinkingOptionId: level,
     });
   }
 
@@ -3119,6 +3366,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async setModel(modelId: string | null): Promise<{ model: string | null }> {
+    this.assertSessionUsable();
     if (!this.connection || !this.sessionId) {
       throw new Error("ACP session not initialized");
     }
@@ -3224,6 +3472,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async setThinkingOption(thinkingOptionId: string | null): Promise<void> {
+    this.assertSessionUsable();
     if (!this.connection || !this.sessionId) {
       throw new Error("ACP session not initialized");
     }
@@ -3283,6 +3532,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
    * The agent manager sends one apply at a time per session.
    */
   async applyOptions(options: ProviderOptions): Promise<Record<string, unknown>> {
+    this.assertSessionUsable();
     assertChangesAreLive({
       provider: this.config.provider,
       patch: options,
@@ -3354,6 +3604,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   private async setConfigFeature(featureId: string, value: unknown): Promise<void> {
+    this.assertSessionUsable();
     if (!this.connection || !this.sessionId) {
       throw new Error("ACP session not initialized");
     }
@@ -3518,6 +3769,124 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     this.cancelPendingPermissions();
 
     await this.stopForegroundTurn({ reason: "interrupt" });
+
+    // A provider that never acknowledges the cancel would wedge the session, so
+    // upstream's hung-turn retirement still runs. It runs unawaited: the promise
+    // above is about the cancellation write, and escalation must not reprice it.
+    const turnId = this.activeForegroundTurnId;
+    if (turnId) {
+      void this.waitForInterruptSettlement(turnId).catch(() => undefined);
+    }
+  }
+
+  private async waitForInterruptSettlement(turnId: string): Promise<void> {
+    const turn =
+      this.activeTurn?.turnId === turnId ? this.activeTurn : this.createActiveTurnWaiter(turnId);
+    this.activeTurn = turn;
+
+    const settledInTime = await settlesWithin(turn.settled, this.interruptGraceMs);
+    if (settledInTime || this.closed || this.activeForegroundTurnId !== turnId) {
+      return;
+    }
+
+    await this.retireHungTurn(turnId);
+  }
+
+  private async retireHungTurn(turnId: string): Promise<void> {
+    this.retiringForInterrupt = true;
+    const child = this.child;
+    try {
+      await this.terminateRunningTerminals(this.interruptKillGraceMs);
+      if (child) {
+        await this.terminateChildWithStdioCleanup(child, this.interruptKillGraceMs);
+      }
+      this.child = null;
+      this.connection = null;
+      this.retiredAfterInterrupt = true;
+      this.synthesizeCanceledToolCalls();
+      this.toolCalls.clear();
+    } finally {
+      this.retiringForInterrupt = false;
+    }
+
+    if (this.closed) {
+      return;
+    }
+
+    this.finishTurn(turnId, {
+      type: "turn_canceled",
+      provider: this.provider,
+      reason: "Interrupted after cancel timeout",
+    });
+
+    if (!this.canResumeSession()) {
+      this.pushEvent({
+        type: "turn_failed",
+        provider: this.provider,
+        error: this.nonResumableRetirementMessage(),
+      });
+    }
+  }
+
+  private nonResumableRetirementMessage(): string {
+    return `Stopped unresponsive ${this.provider} process after cancel timed out. This provider does not support session resume; start a new agent or reload to continue.`;
+  }
+
+  private assertSessionUsable(): void {
+    if (this.closed) {
+      throw new Error(`${this.provider} session is closed`);
+    }
+    if (!this.retiredAfterInterrupt) {
+      return;
+    }
+    if (!this.canResumeSession()) {
+      throw new Error(this.nonResumableRetirementMessage());
+    }
+    throw new StaleProviderSessionError(
+      this.sessionId ?? this.provider,
+      "after cancel timeout retirement",
+    );
+  }
+
+  private createActiveTurnWaiter(turnId: string): {
+    turnId: string;
+    settled: Promise<void>;
+    resolveSettled: () => void;
+  } {
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+    return { turnId, settled, resolveSettled };
+  }
+
+  private async terminateRunningTerminals(timeoutMs: number): Promise<void> {
+    const terminalTerminations = Array.from(this.terminalEntries.values())
+      .filter((terminal) => terminal.running)
+      .map((terminal) =>
+        this.terminateProcess(terminal.child, {
+          gracefulTimeoutMs: timeoutMs,
+          forceTimeoutMs: timeoutMs,
+        }),
+      );
+    await Promise.all(terminalTerminations);
+    this.terminalEntries.clear();
+  }
+
+  private async terminateChildWithStdioCleanup(
+    child: ChildProcessWithoutNullStreams,
+    timeoutMs: number,
+  ): Promise<void> {
+    try {
+      await this.terminateProcess(child, {
+        gracefulTimeoutMs: timeoutMs,
+        forceTimeoutMs: timeoutMs,
+      });
+    } finally {
+      child.stdin?.destroy?.();
+      child.stdout?.destroy?.();
+      child.stderr?.destroy?.();
+    }
   }
 
   async canStopRuntime(): Promise<boolean> {
@@ -3537,6 +3906,8 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     // reservation is possible and no late settlement, control result, phase
     // update, or terminal can touch admission state again.
     this.closed = true;
+    this.activeTurn?.resolveSettled();
+    this.activeTurn = null;
 
     const stop = this.stop;
     if (stop) {
@@ -3577,16 +3948,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       }
     }
 
-    const terminalTerminations = Array.from(this.terminalEntries.values())
-      .filter((terminal) => terminal.running)
-      .map((terminal) =>
-        this.terminateProcess(terminal.child, {
-          gracefulTimeoutMs: 2_000,
-          forceTimeoutMs: 2_000,
-        }),
-      );
-    await Promise.all(terminalTerminations);
-    this.terminalEntries.clear();
+    await this.terminateRunningTerminals(2_000);
 
     if (this.child) {
       await this.terminateProcess(this.child, ACP_PROVIDER_TERMINATION);
@@ -3772,7 +4134,9 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       terminalCommand.shell === false
         ? [this.launchEnv, env, createStringCommandShellEnvOverlay()]
         : [this.launchEnv, env];
+    // A terminal runs commands for the agent, so it runs behind the agent's wrap too.
     const child = spawnProcess(terminalCommand.command, terminalCommand.args, {
+      wrap: this.wrap,
       cwd: params.cwd ?? this.config.cwd,
       ...createProviderEnvSpec({
         runtimeSettings: this.runtimeSettings,
@@ -3902,6 +4266,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     const command = prefix.command;
     const args = [...prefix.args, ...this.defaultCommand.slice(1)];
     const child = spawnProcess(command, args, {
+      wrap: this.wrap,
       cwd: await this.resolveProcessCwd(),
       ...createProviderEnvSpec({
         runtimeSettings: this.runtimeSettings,
@@ -3917,11 +4282,20 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     });
     const processError = rejectOnProcessFailure(child, stderrChunks);
     child.once("exit", (code, signal) => {
-      if (this.closed || this.historyRuntimeReleased) {
+      if (
+        this.closed ||
+        this.historyRuntimeReleased ||
+        this.retiringForInterrupt ||
+        this.child !== child
+      ) {
         return;
       }
       const foregroundTurnId = this.activeForegroundTurnId;
       if (foregroundTurnId) {
+        this.logger.warn(
+          { pid: child.pid, code, signal, idle: !foregroundTurnId },
+          "ACP agent process exited unexpectedly",
+        );
         this.synthesizeCanceledToolCalls();
         this.finishTurn(foregroundTurnId, {
           type: "turn_failed",
@@ -3959,7 +4333,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
             this.clientCapabilityMeta,
             this.clientCapabilities,
           ),
-          clientInfo: { name: "Paseo", version: "dev" },
+          clientInfo: resolveAcpClientInfo(),
         }),
         processError,
       ]),
@@ -3977,7 +4351,14 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   private acpMcpServers(): McpServer[] {
-    return this.capabilities.supportsMcpServers ? normalizeMcpServers(this.config.mcpServers) : [];
+    if (!this.baseCapabilities.supportsMcpServers) {
+      return [];
+    }
+    const servers = normalizeMcpServers(this.config.mcpServers);
+    if (this.agentCapabilities?.mcpCapabilities?.http === false) {
+      return servers.filter((server) => !("type" in server && server.type === "http"));
+    }
+    return servers;
   }
 
   private applySessionState(response: SessionStateResponse): void {
@@ -4028,9 +4409,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       });
       switchedModel = true;
     }
-    if (this.config.thinkingOptionId && this.config.thinkingOptionId !== this.thinkingOptionId) {
-      await this.setThinkingOption(this.config.thinkingOptionId);
-    }
+    await this.applyConfiguredThinkingOption();
     const configuredFeatureValues = this.config.providerOptions ?? {};
     for (const featureOption of this.configFeatureOptions) {
       if (!Object.prototype.hasOwnProperty.call(configuredFeatureValues, featureOption.id)) {
@@ -4051,6 +4430,40 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     // The options are the state, so every select the session opened with is reported, including
     // ones nobody set (a native default is stored like any other value).
     this.openOptionsPatch = this.featureDifferences(configuredFeatureValues);
+  }
+
+  private async applyConfiguredThinkingOption(): Promise<void> {
+    if (this.initialHandle) {
+      // Restoring the saved model or mode can also change the current thinking level.
+      this.thinkingOptionId =
+        deriveCurrentConfigValue(this.configOptions, "thought_level") ?? this.thinkingOptionId;
+    }
+
+    const requested = this.config.thinkingOptionId;
+    if (!requested || requested === this.thinkingOptionId) {
+      return;
+    }
+
+    try {
+      await this.setThinkingOption(requested);
+    } catch (error) {
+      if (!this.initialHandle || this.thinkingOptionWriter || !isACPInvalidParams(error)) {
+        throw error;
+      }
+
+      const option = findSelectConfigOption({
+        configOptions: this.configOptions,
+        category: "thought_level",
+      });
+      if (!option || findSelectConfigChoice({ option, value: requested })) {
+        throw error;
+      }
+
+      this.logger.warn(
+        { requested, current: this.thinkingOptionId, model: this.currentModel },
+        "Saved ACP thinking option is unavailable on resume; keeping the provider's current value",
+      );
+    }
   }
 
   /**
@@ -4521,11 +4934,21 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     this.cancelPendingPermissions(
       (pending) => event.type !== "turn_completed" || pending.turnId === event.turnId,
     );
+    this.activeForegroundTurnId = null;
+    const settledTurn =
+      this.activeTurn && (!event.turnId || this.activeTurn.turnId === event.turnId)
+        ? this.activeTurn
+        : null;
+    if (settledTurn) {
+      this.activeTurn = null;
+    }
+    this.activeForegroundTurnId = null;
     this.fallbackAssistantMessageId = null;
     if (this.submittedUserMessageTurnId === event.turnId) {
       this.submittedUserMessageTurnId = null;
     }
     this.pushEvent(event);
+    settledTurn?.resolveSettled();
   }
 
   private cancelPendingPermissions(
@@ -5289,8 +5712,24 @@ function coerceSessionConfigMetadata(
   return metadata as Partial<AgentSessionConfig>;
 }
 
+async function settlesWithin(promise: Promise<void>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise.then(() => true),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 async function terminateChildProcess(
-  child: ChildProcessWithoutNullStreams,
+  { child, ownsProcessGroup }: Pick<ACPProbeProcess, "child" | "ownsProcessGroup">,
   timeoutMs: number,
   terminate: ProcessTerminator,
 ): Promise<void> {
@@ -5299,6 +5738,7 @@ async function terminateChildProcess(
       ...ACP_PROVIDER_TERMINATION,
       gracefulTimeoutMs: timeoutMs,
       forceTimeoutMs: timeoutMs,
+      ownsProcessGroup,
     });
   } finally {
     child.stdin.destroy();

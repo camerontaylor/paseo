@@ -3327,7 +3327,7 @@ export class AgentManager {
   }
 
   private async discardReloadedChildren(agentId: string): Promise<void> {
-    for (const event of await this.providerSubagents.deleteParent(agentId)) {
+    for (const event of await this.providerSubagents.terminalizeChildren(agentId)) {
       this.dispatch({ type: "provider_subagent", event });
     }
   }
@@ -5995,6 +5995,9 @@ export class AgentManager {
 
   async rewind(agentId: string, messageId: string, mode: RewindMode): Promise<void> {
     let agent = this.requireSessionAgent(agentId);
+    // A peer's running turn owns the conversation, so a rewind is refused before its target is
+    // even looked up: an unknown target must not answer you first.
+    if (this.isPeerRun(agentId)) throw new PeerTurnActiveError(agentId);
     if (this.historySessions.has(agent.session)) {
       agent = await this.ensureInteractiveSession(agentId);
     }

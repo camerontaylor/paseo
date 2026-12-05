@@ -2703,6 +2703,8 @@ describe("native PTY close ownership", () => {
         })
         .mockImplementationOnce(terminal.exit);
       wait = terminal.session.killAndWait({ gracefulTimeoutMs: 10, forceTimeoutMs: 10 });
+      // The Win32 close request follows the async tree kill, so it lands on a microtask.
+      await Promise.resolve();
       expect(terminal.nativeKill).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(10);
       await wait;

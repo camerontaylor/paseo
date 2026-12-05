@@ -104,12 +104,12 @@ async function withFakeACPAgent(
   mode:
     | "reject-set-mode"
     | "reject-set-config-option"
+    | "reject-string-config"
     | "reject-set-model"
     | "reject-model-config"
     | "missing-model-choice"
     | "no-model-selector"
-    | "config-model-only"
-    | "reject-string-config",
+    | "config-model-only",
   run: (command: [string, ...string[]], cwd: string) => Promise<void>,
 ): Promise<void> {
   const testDir = await mkdtemp(path.join(tmpdir(), "paseo-acp-request-errors-"));

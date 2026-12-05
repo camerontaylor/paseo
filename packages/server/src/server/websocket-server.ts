@@ -56,6 +56,7 @@ import {
   toWireDaemonConfig,
   type DaemonConfigStore,
   type MutableDaemonConfig,
+  type ProviderRename,
 } from "./daemon-config-store.js";
 import {
   type ServerInfoStatusPayload,
@@ -717,6 +718,8 @@ export class VoiceAssistantWebSocketServer {
   private eventLoopDelayMonitor: ReturnType<typeof monitorEventLoopDelay> | null = null;
   private unsubscribeSpeechReadiness: (() => void) | null = null;
   private unsubscribeDaemonConfigChange: (() => void) | null = null;
+  /** Provider renames migrate agent records in order, and a close drains what is queued. */
+  private providerRenameMigration: Promise<void> = Promise.resolve();
   private unsubscribeTerminalActivity: (() => void) | null = null;
   private readonly browserToolsBroker: BrowserToolsBroker | null;
   private readonly hubRelationships: HubRelationshipManagement | null;
@@ -973,8 +976,14 @@ export class VoiceAssistantWebSocketServer {
       providerSnapshotManager: this.providerSnapshotManager,
       updateProviderRegistry: (state) => this.agentManager.updateProviderRegistry(state),
     });
-    const unsubscribeChange = this.daemonConfigStore.onChange((config) => {
+    const unsubscribeChange = this.daemonConfigStore.onChange((config, details) => {
+      // Live agents move first: the registry already knows the new id, and repointing them
+      // before storage means a persistence flush cannot write the old id back.
+      for (const rename of details.renamedProviders) {
+        this.agentManager.renameProviderOnLiveAgents(rename.from, rename.to);
+      }
       this.broadcastDaemonConfigChanged(config);
+      this.enqueueProviderRenameMigration([...details.renamedProviders]);
     });
     this.unsubscribeDaemonConfigChange = () => {
       unsubscribeProviderConfig();
@@ -1345,6 +1354,8 @@ export class VoiceAssistantWebSocketServer {
     this.unsubscribeSpeechReadiness = null;
     this.unsubscribeDaemonConfigChange?.();
     this.unsubscribeDaemonConfigChange = null;
+    // Drain queued migrations so a pending rename cannot write storage after teardown.
+    await this.providerRenameMigration;
     this.unsubscribeTerminalActivity?.();
     this.unsubscribeTerminalActivity = null;
     if (this.runtimeMetricsInterval) {
@@ -1428,14 +1439,15 @@ export class VoiceAssistantWebSocketServer {
     sockets: Iterable<WebSocketLike>,
     message: WSOutboundMessage,
     reportRejection = false,
-  ): void {
+  ): number {
     const prepared = this.prepareJsonDelivery(sockets, message, reportRejection);
-    if (!prepared) return;
+    if (!prepared) return 0;
     for (const ws of prepared.sockets) {
       this.sendFrameToClient(ws, prepared.payload, prepared.bytes, () => {
         this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
       });
     }
+    return prepared.sockets.length;
   }
 
   private prepareJsonDelivery(
@@ -1652,8 +1664,8 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
-  private sendToConnection(connection: SessionConnection, message: WSOutboundMessage): void {
-    this.sendMessageToSockets(connection.sockets, message);
+  private sendToConnection(connection: SessionConnection, message: WSOutboundMessage): boolean {
+    return this.sendMessageToSockets(connection.sockets, message) > 0;
   }
 
   private sendBinaryToConnection(connection: SessionConnection, frame: Uint8Array): void {
@@ -1775,7 +1787,10 @@ export class VoiceAssistantWebSocketServer {
         if (!connection) {
           return;
         }
-        this.sendToConnection(connection, wrapSessionMessage(msg));
+        const sent = this.sendToConnection(connection, wrapSessionMessage(msg));
+        if (msg.type === "audio_output" && !sent) {
+          throw new Error("Voice output has no connected client");
+        }
       },
       onMessageToSource: async (source, msg) => {
         if (!connection || !connection.sockets.has(source as WebSocketLike)) {
@@ -2645,6 +2660,47 @@ export class VoiceAssistantWebSocketServer {
     this.broadcast(this.createDaemonConfigChangedMessage(config));
   }
 
+  /**
+   * Storage migration is async, so it runs after the config broadcast. Clients get a second
+   * `daemon_config_changed` once records have moved, which is what makes them refetch the agent
+   * list and see the migrated agents under the new provider id.
+   */
+  private enqueueProviderRenameMigration(renames: readonly ProviderRename[]): void {
+    if (renames.length === 0) {
+      return;
+    }
+    // The stored tail stays settled on failure so one bad migration cannot wedge the ones queued
+    // behind it. Per-rename failures are isolated inside migrateRenamedProviders.
+    this.providerRenameMigration = this.providerRenameMigration
+      .then(() => this.migrateRenamedProviders(renames))
+      .catch((error) => {
+        this.logger.error({ err: error }, "Provider rename migration chain failed");
+      });
+  }
+
+  private async migrateRenamedProviders(renames: readonly ProviderRename[]): Promise<void> {
+    if (renames.length === 0) {
+      return;
+    }
+    let migratedAny = false;
+    for (const rename of renames) {
+      try {
+        const migrated = await this.agentStorage.renameProvider(rename.from, rename.to);
+        migratedAny ||= migrated.length > 0;
+      } catch (err) {
+        this.logger.error(
+          { err, fromProviderId: rename.from, toProviderId: rename.to },
+          "Failed to migrate agent records for renamed provider",
+        );
+      }
+    }
+    if (migratedAny) {
+      // Read the store at completion: a change that landed while the migration ran already
+      // broadcast its own config, and republishing the captured one would supersede it.
+      this.broadcastDaemonConfigChanged(this.daemonConfigStore.get());
+    }
+  }
+
   private bindSocketHandlers(ws: WebSocketLike): void {
     ws.on("message", (...args: unknown[]) => {
       if (this.handedOffTunnelSockets.has(ws)) return;
@@ -3482,6 +3538,27 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
+  /** A stopped script reports its own name and exit code instead of the generic terminal copy. */
+  private terminalAttentionCopy(params: {
+    terminalId: string;
+    workspaceId?: string;
+    terminalName: string;
+    reason: TerminalAttentionReason;
+  }): { title: string; body: string } {
+    const script = params.workspaceId
+      ? this.scriptRuntimeStore
+          ?.listForWorkspace(params.workspaceId)
+          .find((entry) => entry.terminalId === params.terminalId && entry.type === "script")
+      : null;
+    if (script?.lifecycle === "stopped" && params.reason === "finished") {
+      return {
+        title: script.exitCode === 0 ? "Script finished" : "Script failed",
+        body: `${params.terminalName} (exit ${script.exitCode ?? "unknown"})`,
+      };
+    }
+    return { title: terminalAttentionTitle(params.reason), body: params.terminalName };
+  }
+
   // An agent can finish many times while its first finish is unread, for example when it
   // reacts to each event of a background task. The user hears about an unread finish once.
   // A finish that was not delivered, because the user had the agent on screen, does not count.
@@ -3548,8 +3625,12 @@ export class VoiceAssistantWebSocketServer {
       nowMs,
     });
 
-    const title = terminalAttentionTitle(params.reason);
-    const body = params.terminalName;
+    const { title, body } = this.terminalAttentionCopy({
+      terminalId: params.terminalId,
+      ...(workspaceId ? { workspaceId } : {}),
+      terminalName: params.terminalName,
+      reason: params.reason,
+    });
 
     if (plan.shouldPush) {
       void this.pushNotificationSender

@@ -546,7 +546,9 @@ function isListenOverridden(config: PaseoDaemonConfig): boolean {
   return config.configReload?.overrideControlledPaths.includes("daemon.listen") === true;
 }
 
-function createInitialMutableDaemonConfig(config: ResolvedDaemonSettings): MutableDaemonConfig {
+export function createInitialMutableDaemonConfig(
+  config: ResolvedDaemonSettings,
+): MutableDaemonConfig {
   const providers = config.providerOverrides ?? {};
   const tools = resolveDaemonToolsFromConfigOptions({
     tools: config.tools,

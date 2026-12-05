@@ -485,6 +485,11 @@ async function acquireWorkspaceScriptTerminal(params: {
   let reusableTerminal: TerminalSession | null = null;
   if (!serviceScript && existingRuntimeEntry?.terminalId) {
     reusableTerminal = terminalManager.getTerminal(existingRuntimeEntry.terminalId) ?? null;
+    // A previous-version worker keeps its existing terminals alive while draining. New
+    // managed commands belong to a current worker; never send it an unknown message.
+    if (reusableTerminal?.supportsCommandDispatch === false) {
+      reusableTerminal = null;
+    }
   }
   const terminal =
     reusableTerminal ??
@@ -625,10 +630,17 @@ export async function spawnWorkspaceScript(
     });
     runtimeRegistered = true;
 
-    const stopRuntimeIfCurrent = (input: { exitCode: number | null; closeTunnel: boolean }) => {
+    const isCurrentRuntimeRunning = (): boolean => {
       const current = runtimeStore.get({ workspaceId, scriptName });
-      if (current?.terminalId !== terminal.id || current.lifecycle !== "running") {
-        return;
+      return current?.terminalId === terminal.id && current.lifecycle === "running";
+    };
+
+    const stopRuntimeIfCurrent = (input: {
+      exitCode: number | null;
+      closeTunnel: boolean;
+    }): boolean => {
+      if (!isCurrentRuntimeRunning()) {
+        return false;
       }
 
       disposeLifecycleListeners?.();
@@ -644,6 +656,7 @@ export async function spawnWorkspaceScript(
         lifecycle: "stopped",
         terminalId: terminal.id,
         exitCode: input.exitCode,
+        packageJson,
         port: null,
       });
       onLifecycleChanged?.();
@@ -655,6 +668,7 @@ export async function spawnWorkspaceScript(
         },
         "Stopped worktree script",
       );
+      return true;
     };
 
     const unsubscribeExit = terminal.onExit((info) => {
@@ -665,11 +679,6 @@ export async function spawnWorkspaceScript(
     });
 
     let unsubscribeCommandFinished: (() => void) | null = null;
-    if (!serviceScript) {
-      unsubscribeCommandFinished = terminal.onCommandFinished((info) => {
-        stopRuntimeIfCurrent({ exitCode: info.exitCode, closeTunnel: false });
-      });
-    }
     disposeLifecycleListeners = () => {
       unsubscribeExit();
       unsubscribeCommandFinished?.();
@@ -677,6 +686,20 @@ export async function spawnWorkspaceScript(
 
     if (!reusableTerminal) {
       await waitForTerminalBootstrapReadiness(terminal);
+    }
+    if (!isCurrentRuntimeRunning()) {
+      // Exit handling already recorded the stopped state; rollback must not erase it.
+      runtimeRegistered = false;
+      throw new Error(`Terminal stopped before script '${scriptName}' could start`);
+    }
+    if (!serviceScript) {
+      unsubscribeCommandFinished = terminal.onCommandFinished((info) => {
+        const completed = stopRuntimeIfCurrent({ exitCode: info.exitCode, closeTunnel: false });
+        if (completed) {
+          terminal.setActivity("idle");
+        }
+      });
+      terminal.setActivity("working");
     }
     terminal.send(dispatch);
 

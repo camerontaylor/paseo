@@ -191,8 +191,8 @@ function createServer(
       })),
       dispose: vi.fn(),
     }),
-    undefined,
     scriptRuntimeStore,
+    undefined,
     undefined,
     undefined,
     undefined,
@@ -587,7 +587,7 @@ describe("VoiceAssistantWebSocketServer terminal attention notifications", () =>
       });
 
       const { manager, emit } = createTerminalManager();
-      createServer(manager, createWorkspaceRegistry([workspaceRecord()]), realPush);
+      createServer(manager, createWorkspaceRegistry([workspaceRecord()]), undefined, realPush);
 
       emit(
         transition({

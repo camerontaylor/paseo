@@ -100,6 +100,44 @@ advertising it would claim a lane that no longer exists. App tests:
 five, because a stub missing `Laptop` failed every suite that renders a host
 badge.
 
+**Repaired the files the merge resolved to the fork's copy wholesale.** Fifteen
+files kept their pre-merge fork content while upstream had rewritten them, so
+v0.19.1's changes were simply absent, with no conflict to show for it. The worst
+were `claude/agent.ts` (upstream's MCP-server delivery, single-flight query
+launch, streaming block snapshots and subagent notification restoration all
+missing) and `agent-manager.test.ts`, whose fork copy still imported the deleted
+`InMemoryAgentTimelineStore`. Each is now a real three-way merge of upstream plus
+the fork's carries.
+
+- `claude/agent.ts` is upstream's file with the fork's `assertSessionOpen()`
+  contract (a closed session throws at entry and after every await that can
+  outlive it) and the macOS `USER`/`LOGNAME` fill-in that keeps Claude's Keychain
+  account name stable under a LaunchAgent.
+- `acp-agent.ts` merges upstream's machinery into the fork's admission state
+  machine. `interrupt()` keeps the fork's contract — returning means the
+  cancellation write settled — and starts upstream's hung-turn retirement
+  unawaited; awaiting it inside `interrupt()` made every staged-replacement test
+  time out and could retire the child before the terminal arrived. Upstream's
+  process-group termination is what `ownsProcessGroup` reaches: the fork's
+  dependency-injected terminator now signals the group it owns and still spares a
+  detached `jcode serve` when `spareDetachedOnForce` is set.
+- `worker-terminal-manager.ts` keeps both gates: upstream's silent drop for
+  protocol-gated messages (`palette`) and the fork's explicit error when a
+  `command` reaches a draining worker, which its test asserts.
+- `voice-session.ts` keeps the fork's narrow host seam, so attaching voice mode
+  never reloads or restarts the agent. Upstream's `requireVoiceSpeak` reload path
+  and its two tests are dropped with it, since there is no reload left to check.
+- Test files took upstream's list plus the fork's additions: the OMP fast-mode
+  tests, the receipts test for a send that defers to the queue, the generic-ACP
+  `reject-string-config` mode, upstream's v6/v7 worker draining test, and
+  upstream's `worktree-bootstrap`/provider-rename harnesses. The fork's
+  deferred-flush teardown test now asserts against a missing timeline instead of
+  the deleted in-memory store.
+
+`packages/protocol/src/messages.agent-queue.test.ts` was missing entirely: the
+merge dropped upstream's added file, so the adopted queue protocol shipped
+without the schema test that pins it.
+
 **Adopted upstream where the fork's own tests encoded the older behaviour.**
 Provider schemas are upstream's `.strip()` everywhere; the fork's `.strict()`
 conversion is gone and upstream's evolvability test enforces that. Workspace-only
@@ -149,6 +187,46 @@ Carries kept through the merge: the ACP prompt lane with shared/vendor turns,
 steering and detach; companion stream, artifacts, pins and Q&A; provider
 accounts; voice receipts; native config; session metrics; the desktop
 `build:version` wrapper and the app `pretypecheck` hook.
+
+**Restored the fork behaviour the second pass of the merge dropped.** Passing
+tests, not the file list, is what surfaced these: every one was a fork carry
+that the merged code kept the shape of but lost the body of, or an upstream
+rewrite the fork's own tests never exercised.
+
+- `worktree-bootstrap.ts` lost the fork's launch guards. A script whose shell
+  exits during bootstrap throws `Terminal stopped before script '…' could
+  start` again instead of resolving, a plain script's command completion still
+  records `working` → `idle` activity, the stopped entry keeps the `packageJson`
+  identity that labels a discovered package script, and a draining worker's
+  terminal (`supportsCommandDispatch === false`) is never reused for a new
+  managed command.
+- `websocket-server.ts` lost three things. `sendToConnection` returns whether a
+  socket took the frame again, so voice output to a detached relay client fails
+  loudly instead of silently; `terminalAttentionCopy` reports `Script finished`
+  and `Script failed` with the script's name and exit code; and the
+  `daemon_config_changed` handler repoints live agents on a provider rename and
+  queues the storage migration, which `close()` drains.
+- `provider-subagents/store.ts`: a reload used `deleteParent`, which deletes the
+  parent's own timeline along with every child's. A rewound or resumed agent
+  therefore lost the prompts a rewind targets (`TimelineRewindTargetError` on a
+  restored session). Reload now calls `terminalizeChildren`, which marks the
+  session's running children canceled and leaves all history in place.
+- `agent-manager.ts`: `rewind` refuses a peer run before it resolves the target.
+  A peer's turn owns the conversation, so an unknown message id must not answer
+  you first (`PeerTurnActiveError`, not `TimelineRewindTargetError`).
+- `terminal.ts` uses the shared cmd.exe dialect for `.cmd`/`.bat` shims
+  (`windowsCommandLine` from `@getpaseo/plugin/internal/windows-command`) in
+  both the spawn path and the fork's `buildTerminalCommand`, replacing the
+  fork's local escaper that escaped every metacharacter twice. The fork's
+  one-way Windows close stays, and the forced pass now reissues a close that
+  threw: upstream's version force-kills the tree but never retries the console
+  close, which leaks the ConPTY.
+
+Three fork tests now assert upstream's behaviour instead of the fork's:
+`getTimeline` is async, an agent message reaches the provider as
+`<paseo-message …/>` after the prompt text, and a turn's start is dispatched to
+subscribers rather than yielded on the caller's stream (so a late subscriber
+replays it, and a replacement's start is observed there).
 
 ## 0.17.4 base decision — 2026-11-25
 

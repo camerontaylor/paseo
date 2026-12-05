@@ -76,6 +76,44 @@ describe("ProviderSubagentStore", () => {
     expect(await subagents.list("parent-b")).toHaveLength(1);
   });
 
+  test("terminalizes running provider children without deleting the parent's own history", async () => {
+    const timeline = new AgentTimeline();
+    const subagents = new ProviderSubagentStore(timeline);
+    await timeline.importHistory({ agentId: "parent-a" }, [
+      {
+        provider: "codex",
+        timestamp: "2026-07-12T10:00:00.000Z",
+        item: { type: "user_message", messageId: "parent-prompt", text: "keep me" },
+      },
+    ]);
+    await subagents.apply("parent-a", "codex", {
+      type: "upsert",
+      id: "child-1",
+      status: "running",
+      timestamp: "2026-07-12T10:00:01.000Z",
+    });
+    await subagents.apply("parent-a", "codex", {
+      type: "upsert",
+      id: "child-2",
+      status: "completed",
+      timestamp: "2026-07-12T10:00:02.000Z",
+    });
+
+    expect(await subagents.terminalizeChildren("parent-a")).toEqual([
+      expect.objectContaining({
+        type: "upsert",
+        subagent: expect.objectContaining({ id: "child-1", status: "canceled" }),
+      }),
+    ]);
+    expect(await subagents.list("parent-a")).toEqual([
+      expect.objectContaining({ id: "child-1", status: "canceled" }),
+      expect.objectContaining({ id: "child-2", status: "completed" }),
+    ]);
+    expect((await timeline.fetch({ agentId: "parent-a" })).rows).toMatchObject([
+      { item: { type: "user_message", messageId: "parent-prompt" } },
+    ]);
+  });
+
   test("limits oversized provider child tool output before storage", async () => {
     const subagents = new ProviderSubagentStore(new AgentTimeline());
     const output = "x".repeat(70 * 1024);

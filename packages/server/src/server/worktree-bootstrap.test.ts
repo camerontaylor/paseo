@@ -499,18 +499,14 @@ describe("runWorktreeAutoTerminals", () => {
     "preserves stopped %s state when its shell exits during bootstrap",
     async (type) => {
       commitPaseoScripts({ web: { command: "npm run dev", type } });
-      const routeStore = new ScriptRouteStore();
       const runtimeStore = new WorkspaceScriptRuntimeStore();
       const terminalRecords: StubTerminalRecord[] = [];
       await expect(
         spawnWorkspaceScript({
           repoRoot: repoDir,
           workspaceId: repoDir,
-          projectSlug: "repo",
           branchName: "feature-socket-service",
           scriptName: "web",
-          daemonPort: 6767,
-          serviceProxy: routeStore,
           runtimeStore,
           terminalManager: createStubTerminalManager([], terminalRecords, 7),
         }),
@@ -523,7 +519,6 @@ describe("runWorktreeAutoTerminals", () => {
       expect(terminalRecords[0].sentInputs).toEqual([]);
       expect(terminalRecords[0].activity).toEqual([]);
       expect(terminalRecords[0].commandSubscriptions).toBe(0);
-      expect(routeStore.listRoutes()).toEqual([]);
     },
   );
 
@@ -578,11 +573,8 @@ describe("runWorktreeAutoTerminals", () => {
     await spawnWorkspaceScript({
       repoRoot: repoDir,
       workspaceId: repoDir,
-      projectSlug: "repo",
       branchName: "main",
       scriptName,
-      daemonPort: 6767,
-      serviceProxy: new ScriptRouteStore(),
       runtimeStore,
       terminalManager: createStubTerminalManager(calls, records),
     });
@@ -614,11 +606,8 @@ describe("runWorktreeAutoTerminals", () => {
       spawnWorkspaceScript({
         repoRoot: repoDir,
         workspaceId: repoDir,
-        projectSlug: "repo",
         branchName: "main",
         scriptName,
-        daemonPort: 6767,
-        serviceProxy: new ScriptRouteStore(),
         runtimeStore,
         terminalManager: createStubTerminalManager(calls, records),
       }),
@@ -688,11 +677,8 @@ describe("runWorktreeAutoTerminals", () => {
     const currentResult = await spawnWorkspaceScript({
       repoRoot: repoDir,
       workspaceId: repoDir,
-      projectSlug: "repo",
       branchName: "feature-script-rerun",
       scriptName: "typecheck",
-      daemonPort: null,
-      serviceProxy: routeStore,
       runtimeStore,
       terminalManager,
     });
