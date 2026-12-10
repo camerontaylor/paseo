@@ -42,6 +42,10 @@ workspace navigation.
 - `CLAUDE.md` no longer links `docs/queue-mirroring.md`; the doc was retired
   with the fork queue in 0.19.1.
 
+**Includes the v0.19.1 sync branch.** Custom now contains PR #36
+(`fm/paseo-merge-0191`, `e7dca856`), merged immediately before v0.20.3. That PR
+is superseded by this merge; close it once custom is pushed.
+
 ## 0.19.1 base decision — 2026-12-05
 
 Merge upstream `v0.19.1` (`a9a803be5`) into committed custom `4b2f0d4cd`; merge

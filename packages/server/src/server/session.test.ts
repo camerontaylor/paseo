@@ -37,6 +37,12 @@ import {
   type FileTransferFrame,
 } from "@getpaseo/protocol/binary-frames/index";
 import { Session } from "./session.js";
+import { createAgentQueueBackend, type AgentQueueBackend } from "./session/agent-queue-source.js";
+import {
+  createAgentMessageDelivery,
+  createMemoryAgentMessageQueueStore,
+} from "./agent/agent-messages/index.js";
+import { MessageReceipts } from "./message-receipts/index.js";
 import {
   terminalCleanupRecordPath,
   terminalWorkerDirectory,
@@ -546,6 +552,8 @@ interface SessionForTestOptions {
   pluginRuntime?: SessionOptions["pluginRuntime"];
   orchestrationSkills?: SessionOptions["orchestrationSkills"];
   workspaceLabelService?: WorkspaceLabelService;
+  agentMessages?: SessionOptions["agentMessages"];
+  agentQueue?: AgentQueueBackend;
 }
 
 function createSessionForTest(options: SessionForTestOptions = {}): Session {
@@ -583,7 +591,8 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
   const sessionOptions: SessionOptions = {
     workspaceRuntimeStore: options.workspaceRuntimeStore ?? createWorkspaceRuntimeStore(),
     messageReceipts: options.messageReceipts ?? createMessageReceiptsStub(),
-    agentMessages: createAgentMessageDeliveryStub(),
+    agentMessages: options.agentMessages ?? createAgentMessageDeliveryStub(),
+    agentQueue: options.agentQueue,
     creationService: createTestCreationService(),
     clientId: options.clientId ?? "test-client",
     voiceOwner: options.voiceOwner,

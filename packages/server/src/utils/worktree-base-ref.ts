@@ -245,7 +245,7 @@ export async function resolveRepositoryDefaultBranch(
   git: RunGitCommand = runGitCommand,
 ): Promise<string | null> {
   const configured = await configuredBaseRef(cwd, git);
-  if (configured) return branchNameFromRef(configured);
+  if (configured) return configured;
   const s = await readRefs(cwd, git);
   const ref = await defaultRef(cwd, s, git);
   return ref ? defaultBranchName(s, ref) : null;

@@ -1512,7 +1512,10 @@ async function resolveBaseRefForCwd(
     { storedBaseRef: null, currentBranch: null },
     getRunGitCommand(context),
   );
-  return { storedBaseRef: null, resolvedBaseRef: baseRef, defaultBaseRef };
+  // A configured base is stored verbatim and callers keep that exact ref; the default branch
+  // resolves to the branch name the checkout reports.
+  const configured = await getGitConfigValue(cwd, PASEO_BASE_BRANCH_CONFIG_KEY, context);
+  return { storedBaseRef: null, resolvedBaseRef: configured ?? baseRef, defaultBaseRef };
 }
 
 // With no stored base, the base is the default ref the checkout selected, and callers echo it by
@@ -2431,13 +2434,20 @@ async function collectCheckoutSnapshotFacts(
   const storedBaseRef = storedBaseRefFromMetadata(paseoWorktreeMetadata);
   const {
     defaultBaseRef,
-    baseRef: resolvedBaseRef,
+    baseRef: resolvedBranch,
     baseRefBranch,
   } = await resolveCheckoutBase(
     cwd,
     { storedBaseRef, currentBranch: inspected.currentBranch },
     getRunGitCommand(context),
   );
+  // A configured base is kept as the exact ref it was stored as; only the default branch
+  // resolves to the branch name the checkout reports.
+  const configuredBaseRef =
+    storedBaseRef === null
+      ? await getGitConfigValue(cwd, PASEO_BASE_BRANCH_CONFIG_KEY, context)
+      : null;
+  const resolvedBaseRef = storedBaseRef ?? configuredBaseRef ?? resolvedBranch;
   const mainRepoRoot = await getMainRepoRootFromCommonDir(
     cwd,
     inspected.gitCommonDir,

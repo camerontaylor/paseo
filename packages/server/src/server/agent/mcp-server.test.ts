@@ -5234,6 +5234,7 @@ describe("send_agent_prompt MCP tool", () => {
             provider: "codex",
             reason: index < 2 ? "error" : "finished",
             attentionTimestamp: snapshots[index],
+            ...(index === 2 ? { finishedTurnId: expect.any(String) } : {}),
           })),
         );
         expect(await new AgentStorage(join(workdir, "agents"), logger).get(child.id)).toMatchObject(

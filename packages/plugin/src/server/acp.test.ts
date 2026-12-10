@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import type { ChildProcess } from "node:child_process";
+import diagnosticsChannel from "node:diagnostics_channel";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,9 +15,16 @@ import type {
   ProviderConnection,
   ProviderEvent,
   ProviderInput,
+  ProviderPermissionResponse,
 } from "./provider.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runAcpProvider, type AcpOptions, type AcpStreamMessage } from "./acp.js";
+import {
+  runAcpProvider,
+  type AcpOptions,
+  type AcpStreamMessage,
+  type AcpTransformer,
+  type AcpTurnEndContext,
+} from "./acp.js";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 
 // Captured from camerontaylor/jcode 101858d8bc38328cd1bcc148e3973b9cb499a7d6, tests/fixtures/acp.

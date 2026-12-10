@@ -78,12 +78,15 @@ export class AgentArtifactCollector {
     if (item.status !== "completed") {
       return;
     }
-    if (item.detail.type !== "write" && item.detail.type !== "edit") {
+    // Providers and fixtures predate the required detail field, so a call without one has nothing
+    // to collect.
+    const detail = item.detail;
+    if (detail?.type !== "write" && detail?.type !== "edit") {
       return;
     }
     const turn = this.activeTurns.get(agentId);
     if (turn) {
-      this.addCandidate(turn, item.detail.filePath);
+      this.addCandidate(turn, detail.filePath);
     }
   }
 

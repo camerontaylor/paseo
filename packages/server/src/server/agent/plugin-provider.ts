@@ -2245,14 +2245,14 @@ class PluginAgentSession implements AgentSession {
   }
 
   private async clearBinding(): Promise<void> {
-    this.unsubscribe?.();
-    this.unsubscribe = null;
     // A child leaves only once it closed, so a failed close can retry the remaining children.
     for (const [id, child] of this.children) {
       await child.session.close();
       child.unsubscribe();
       this.children.delete(id);
     }
+    this.unsubscribe?.();
+    this.unsubscribe = null;
     this.subagentIdsBySession.clear();
     this.history.clear();
     this.timelineSnapshots.clear();
@@ -2298,6 +2298,7 @@ class PluginAgentSession implements AgentSession {
         this.permissionResponses.delete(request.id);
       }
       await this.clearBinding();
+      await this.bridge.close();
       replay.closed = true;
     }
     const bridge = await this.reopen(replay.persistence, replay.config, this.committedOptions);
