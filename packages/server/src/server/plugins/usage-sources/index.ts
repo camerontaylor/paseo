@@ -394,6 +394,13 @@ export class UsageSourceRegistry {
     }
   }
 
+  invalidateReports(predicate: (id: string) => boolean): void {
+    this.byAgent.clear();
+    for (const map of [this.defaults, this.known, this.cache, this.successful, this.pending]) {
+      for (const id of map.keys()) if (predicate(id)) map.delete(id);
+    }
+  }
+
   async listReports(options: ListUsageReportsOptions = {}): Promise<UsageReportEntry[]> {
     if (options.agentId !== undefined && options.reportIds !== undefined)
       throw new Error("agentId and reportIds cannot be combined");
@@ -1072,6 +1079,7 @@ export class UsageSourceRegistry {
     return preserved;
   }
 
+  // eslint-disable-next-line complexity
   private async discoverSource(
     source: UsageSource,
     {
@@ -1097,30 +1105,51 @@ export class UsageSourceRegistry {
     try {
       const accounts = z
         .array(
-          z.object({
-            key: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/),
-            label: z.string().optional(),
-            harness: z.string().min(1).optional(),
-            provider: z.string().min(1).optional(),
-            input: z.json(),
-            report: UsageReportSchema.optional(),
-          }),
+          z.union([
+            z.object({
+              key: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/),
+              label: z.string().optional(),
+              harness: z.string().min(1).optional(),
+              provider: z.string().min(1).optional(),
+              input: z.json(),
+              report: UsageReportSchema.optional(),
+            }),
+            z
+              .object({
+                providerId: z.string().regex(/^[A-Za-z0-9._-]{1,119}$/),
+                label: z.string(),
+              })
+              .catchall(z.json()),
+          ]),
         )
         .parse(await source.discover(sourceScope));
       for (const account of accounts) {
-        const id = `${source.id}:${account.key}`;
+        const key = "providerId" in account ? `provider.${account.providerId}` : account.key;
+        const id = `${source.id}:${key}`;
         const known = reports.get(id);
         // COMPAT(usageLoginHarness): added in v0.11.0, remove after 2027-04-05 once plugin floor >= v0.11.0.
+        // The scope's name wins: a configured provider environment is what the user named, and
+        // the plugin's own harness label is the same for every login it discovers.
         const login: Login = {
-          input: account.input,
-          harness: harness ?? account.harness ?? source.label,
-          ...(account.provider ? { provider: account.provider } : {}),
+          input: "providerId" in account ? account : account.input,
+          harness:
+            harness ??
+            ("harness" in account && typeof account.harness === "string"
+              ? account.harness
+              : undefined) ??
+            source.label,
+          ...("provider" in account && typeof account.provider === "string"
+            ? { provider: account.provider }
+            : {}),
         };
-        if (account.report !== undefined) {
+        const parsedReport =
+          "report" in account ? UsageReportSchema.safeParse(account.report) : null;
+        const report = parsedReport?.success ? parsedReport.data : undefined;
+        if (report !== undefined) {
           this.discoveryReportedSources.add(source.id);
-          const reportKey = loginReportKey(source.id, account.input);
-          sourceReports.set(reportKey, account.report);
-          discoveredReports?.set(reportKey, account.report);
+          const reportKey = loginReportKey(source.id, login.input);
+          sourceReports.set(reportKey, report);
+          discoveredReports?.set(reportKey, report);
         }
         if (known) {
           if (!known.logins.some((existing) => sameLogin(existing, login)))
@@ -1184,21 +1213,23 @@ export class UsageSourceRegistry {
       providers: reports.flatMap((entry) => {
         // COMPAT(providerUsageList): the legacy list has no status for a report nobody fetched.
         if (entry.report.status === "not_fetched") return [];
-        return [
-          {
-            providerId: entry.sourceId,
-            displayName: entry.account.label
-              ? `${entry.sourceLabel} (${entry.account.label})`
-              : entry.sourceLabel,
-            status: entry.report.status,
-            planLabel:
-              entry.report.status === "available" ? (entry.report.planLabel ?? null) : null,
-            windows: entry.report.status === "available" ? entry.report.windows : [],
-            balances: entry.report.status === "available" ? (entry.report.balances ?? []) : [],
-            details: entry.report.status === "available" ? (entry.report.details ?? []) : [],
-            error: legacyError(entry.report, this.now()),
-          },
-        ];
+        const prefix = `${entry.sourceId}:provider.`;
+        const custom = entry.id.startsWith(prefix);
+        let displayName = entry.sourceLabel;
+        if (entry.account.label) displayName = `${entry.sourceLabel} (${entry.account.label})`;
+        if (custom) displayName = entry.account.label ?? entry.sourceLabel;
+        const provider: ProviderUsage = {
+          providerId: custom ? entry.id.slice(prefix.length) : entry.sourceId,
+          displayName,
+          status: entry.report.status,
+          planLabel: entry.report.status === "available" ? (entry.report.planLabel ?? null) : null,
+          windows: entry.report.status === "available" ? entry.report.windows : [],
+          balances: entry.report.status === "available" ? (entry.report.balances ?? []) : [],
+          details: entry.report.status === "available" ? (entry.report.details ?? []) : [],
+          error: legacyError(entry.report, this.now()),
+        };
+        if (custom) provider.baseProviderId = entry.sourceId;
+        return [provider];
       }),
     };
   }

@@ -33,6 +33,7 @@ export interface SeedDaemonClient {
     config: import("@getpaseo/protocol/messages").MutableDaemonConfigPatch,
   ): Promise<{ config: import("@getpaseo/protocol/messages").MutableDaemonConfig }>;
   getDaemonConfig(): Promise<{ config: import("@getpaseo/protocol/messages").MutableDaemonConfig }>;
+  scanAgentArtifacts(agentId: string): Promise<{ addedOrUpdated: number; total: number }>;
   installDirectoryPlugin(
     directoryPath: string,
     id?: string,
@@ -142,6 +143,7 @@ export interface SeedDaemonClient {
         workspaceId?: string;
         model: string | null;
         currentModeId: string | null;
+        thinkingOptionId?: string | null;
         status: string;
         title?: string | null;
         metadata?: Record<string, unknown>;

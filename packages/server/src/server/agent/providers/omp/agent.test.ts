@@ -46,6 +46,32 @@ const ABORTED_TERMINAL_RESPONSE: OmpAgentMessage = {
   errorMessage: "Interrupted by user",
 };
 
+test.each([
+  { command: "follow-up", streamingBehavior: "followUp" },
+  { command: "steer", streamingBehavior: "steer" },
+] as const)(
+  "an idle /$command is submitted as a prompt so OMP can start a turn",
+  async ({ command, streamingBehavior }) => {
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+    const session = await client.createSession({ provider: "omp", cwd: process.cwd() });
+    onTestFinished(() => session.close());
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    const handler = session.tryHandleOutOfBand?.(`/${command} check the build`);
+    expect(handler).not.toBeNull();
+    await handler!.run({ emit: () => {} });
+    expect(runtime.latestSession().prompts).toEqual([
+      { message: "check the build", imageCount: 0, streamingBehavior },
+    ]);
+    const starts = events.filter((event) => event.type === "turn_started");
+    expect(starts).toEqual([{ type: "turn_started", provider: "omp", turnId: expect.any(String) }]);
+    runtime.latestSession().beginTurn();
+    expect(events.filter((event) => event.type === "turn_started")).toEqual(starts);
+    expect(runtime.latestSession().abortRequested).toBe(false);
+  },
+);
+
 test("exposes the OMP Fast setting before the first prompt", async () => {
   const runtime = new FakeOmp();
   runtime.queueSessionSetup((session) => {
@@ -88,19 +114,6 @@ test("keeps the draft Fast control hidden when OMP does not report Fast state", 
     options: {},
   });
   expect(runtime.latestSession().closed).toBe(true);
-});
-
-test("an idle follow-up is submitted as a prompt so OMP can start a turn", async () => {
-  const runtime = new FakeOmp();
-  const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
-  const session = await client.createSession({ provider: "omp", cwd: process.cwd() });
-  onTestFinished(() => session.close());
-  const handler = session.tryHandleOutOfBand?.("/follow-up check the build");
-  expect(handler).not.toBeNull();
-  await handler!.run({ emit: () => {} });
-  expect(runtime.latestSession().prompts).toEqual([
-    { message: "check the build", imageCount: 0, streamingBehavior: "followUp" },
-  ]);
 });
 
 test("OMP ready timeout defaults to 20 seconds and RPC timeout overrides both", () => {

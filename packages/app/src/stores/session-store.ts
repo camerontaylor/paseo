@@ -25,6 +25,7 @@ import {
 } from "@/composer/submission/model";
 import type { PendingPermission } from "@/types/shared";
 import type { AgentLifecycleStatus } from "@getpaseo/protocol/agent-lifecycle";
+import type { CompanionEntry } from "@getpaseo/protocol/companion-stream";
 import type {
   AgentPermissionRequest,
   AgentOptionControl,
@@ -34,6 +35,7 @@ import type {
   AgentMode,
   AgentCapabilityFlags,
   AgentUsage,
+  AgentArtifact,
   AgentMetric,
   AgentPersistenceHandle,
 } from "@getpaseo/protocol/agent-types";
@@ -115,6 +117,8 @@ export interface Agent {
   labels: Record<string, string>;
   metadata?: Record<string, JsonValue>;
   projectPlacement?: ProjectPlacementPayload | null;
+  artifacts?: AgentArtifact[];
+  companionEntries?: CompanionEntry[];
 }
 
 export type AgentOverlay = (agent: Agent) => Agent;

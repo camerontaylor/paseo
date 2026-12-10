@@ -3,6 +3,7 @@ import type {
   SessionInfo,
   SessionMessageInfo,
   SessionCreateInput,
+  SessionInstructionsEntryPutInput,
 } from "@opencode/client";
 import type { V2Api } from "../v2/api.js";
 import type { V2Connection } from "../v2/runtime.js";
@@ -30,6 +31,8 @@ export class V2Harness {
   readonly creates: SessionCreateInput[] = [];
   readonly prompts: string[] = [];
   readonly environments: Array<{ sessionID: string; variables: Record<string, string> }> = [];
+  readonly mcpAdds: string[] = [];
+  readonly instructionEntries: SessionInstructionsEntryPutInput[] = [];
   readonly instructions = new Map<string, string>();
   releases = 0;
   releaseStopsServer = false;
@@ -221,7 +224,9 @@ export class V2Harness {
       instructions: {
         entry: {
           list: async () => [...this.instructions].map(([key, value]) => ({ key, value })),
-          put: async ({ key, value }) => {
+          put: async (input) => {
+            this.instructionEntries.push(input);
+            const { key, value } = input;
             this.instructions.set(key, String(value));
           },
           remove: async ({ key }) => {

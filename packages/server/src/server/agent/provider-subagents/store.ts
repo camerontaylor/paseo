@@ -168,6 +168,23 @@ export class ProviderSubagentStore {
     return this.timeline.fetch(childScope(parentAgentId, subagentId), options);
   }
 
+  /**
+   * Ends the parent's running children: the session that reported them is closed, so none of them
+   * can still be running. Their records and history stay, so a reload lists them as canceled.
+   */
+  async terminalizeChildren(parentAgentId: string): Promise<ProviderSubagentStoreEvent[]> {
+    const updates: ProviderSubagentStoreEvent[] = [];
+    for (const child of await this.list(parentAgentId)) {
+      if (child.status !== "running") continue;
+      const subagent = await this.timeline.recordChild(childScope(parentAgentId, child.id), () => ({
+        ...child,
+        status: "canceled" as const,
+      }));
+      if (subagent) updates.push({ type: "upsert", subagent });
+    }
+    return updates;
+  }
+
   /** Deletes the parent's history and every child's, retired children included. */
   async deleteParent(parentAgentId: string): Promise<ProviderSubagentStoreEvent[]> {
     const listed = await this.list(parentAgentId);

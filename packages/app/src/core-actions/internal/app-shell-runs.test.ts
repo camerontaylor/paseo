@@ -41,6 +41,7 @@ function createShell(state: ShellState = {}) {
   const shell: AppShell = {
     pathname: () => state.pathname ?? "/h/srv/workspace/ws-2",
     isMobile: () => state.isMobile ?? false,
+    historyGo: (delta) => did.push(["history-go", delta]),
     router: {
       push: (route) => did.push(["router-push", route]),
       replace: (route) => did.push(["router-replace", route]),

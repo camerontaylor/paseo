@@ -29,6 +29,8 @@ export const CORE_ACTIONS: readonly CoreActionDefinition[] = [
   { id: "paseo/workspace.switcher.next", title: "Switch to recent workspace" },
   { id: "paseo/workspace.switcher.previous", title: "Switch to recent workspace (reverse)" },
   { id: "paseo/workspace.project.pick", title: "Switch project" },
+  { id: "paseo/navigation.back", title: "Back" },
+  { id: "paseo/navigation.forward", title: "Forward" },
 
   // Workspace
   { id: "paseo/workspace.archive", title: "Archive workspace", context: "workspace" },

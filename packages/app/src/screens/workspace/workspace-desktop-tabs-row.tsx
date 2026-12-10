@@ -28,6 +28,8 @@ import Maximize from "lucide-react-native/icons/maximize";
 import Minimize from "lucide-react-native/icons/minimize";
 import Plus from "lucide-react-native/icons/plus";
 import X from "lucide-react-native/icons/x";
+import History from "lucide-react-native/icons/rotate-ccw-clock";
+import Search from "lucide-react-native/icons/search";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import Animated from "react-native-reanimated";
 import { useTranslation } from "react-i18next";
@@ -50,7 +52,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useShortcutKeys } from "@/keyboard";
 import { useActionHandler, useActionScope } from "@/actions";
 import { WORKSPACE_SECONDARY_HEADER_HEIGHT, useIsCompactFormFactor } from "@/constants/layout";
-import { CONTROL_HEIGHTS } from "@/components/ui/control-geometry";
+import { CONTROL_HEIGHTS, TOOLBAR_CONTROL_SIZES } from "@/components/ui/control-geometry";
 import type { ShortcutKey } from "@/utils/format-shortcut";
 import { Shortcut } from "@/components/ui/shortcut";
 import { useWorkspaceTabLayout } from "@/screens/workspace/use-workspace-tab-layout";
@@ -82,6 +84,7 @@ import { TrailingActionScrim } from "@/components/ui/trailing-action-scrim";
 import { useCompactTimeAgo } from "@/hooks/use-time-ago";
 import { formatCompactTimeAgoAsProse } from "@/utils/time";
 import { WorkspaceNewTabMenuContent } from "@/screens/workspace/workspace-new-tab-menu";
+import { WorkspaceRecentAgentsMenuContent } from "@/screens/workspace/workspace-recent-agents-menu";
 import {
   paneContentToolbarIconSize,
   paneContentToolbarTrailingPadding,
@@ -97,7 +100,7 @@ import { useSessionStore } from "@/stores/session-store";
 import { usePostRestoreRevealHold } from "@/screens/workspace/post-restore-reveal-holds";
 
 const DROPDOWN_WIDTH = 220;
-const DEFAULT_INLINE_ADD_BUTTON_RESERVED_WIDTH = 36;
+const DEFAULT_INLINE_ADD_BUTTON_RESERVED_WIDTH = 36 + TOOLBAR_CONTROL_SIZES.pointer;
 const PANE_SPLIT_ACTIONS_HORIZONTAL_PADDING = 2;
 const PANE_SPLIT_ACTIONS_OUTER_MARGIN =
   paneContentToolbarTrailingPadding(false, "glyph") - PANE_SPLIT_ACTIONS_HORIZONTAL_PADDING;
@@ -128,6 +131,7 @@ const AGENT_TOOLTIP_TITLE_MAX_LENGTH = 80;
 
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
 const ThemedX = withUnistyles(X);
+const ThemedSearch = withUnistyles(Search);
 const ThemedCopy = withUnistyles(Copy);
 
 const ThemedRotateCw = withUnistyles(RotateCw);
@@ -135,6 +139,7 @@ const ThemedArrowLeftToLine = withUnistyles(ArrowLeftToLine);
 const ThemedArrowRightToLine = withUnistyles(ArrowRightToLine);
 const ThemedCopyX = withUnistyles(CopyX);
 const ThemedPencil = withUnistyles(Pencil);
+const ThemedHistory = withUnistyles(History);
 const ThemedPlus = withUnistyles(Plus);
 const ThemedColumns2 = withUnistyles(Columns2);
 const ThemedRows2 = withUnistyles(Rows2);
@@ -229,6 +234,7 @@ interface WorkspaceNewTabButtonProps {
   host: PaneHost;
   launchPurpose: WorkspaceTabLaunchPurpose;
   serverId: string;
+  workspaceId: string;
   paneId?: string;
   shortcutKeys: ShortcutKey[][] | null;
   placement: "inline" | "toolbar";
@@ -239,6 +245,7 @@ function WorkspaceNewTabButton({
   host,
   launchPurpose,
   serverId,
+  workspaceId,
   paneId,
   shortcutKeys,
   placement,
@@ -246,24 +253,37 @@ function WorkspaceNewTabButton({
   const { t } = useTranslation();
   const tooltipText = t("workspace.tabs.actions.newTab");
   const menu = (
-    <DropdownMenu>
-      <ToolbarButton
-        kind="menu"
-        label={tooltipText}
-        shortcut={shortcutKeys}
-        testID="workspace-new-tab-button"
-        style={placement === "inline" ? styles.inlineNewTabButton : undefined}
-      >
-        <ThemedPlus size={TAB_RAIL_GLYPH_SIZE} uniProps={extraMutedColorMapping} />
-      </ToolbarButton>
-      <WorkspaceNewTabMenuContent
-        serverId={serverId}
-        purpose={launchPurpose}
-        host={host}
-        panePanelKinds={panePanelKinds}
-        paneId={paneId}
-      />
-    </DropdownMenu>
+    <>
+      <DropdownMenu>
+        <ToolbarButton
+          kind="menu"
+          label={tooltipText}
+          shortcut={shortcutKeys}
+          testID="workspace-new-tab-button"
+          style={placement === "inline" ? styles.inlineNewTabButton : undefined}
+        >
+          <ThemedPlus size={TAB_RAIL_GLYPH_SIZE} uniProps={extraMutedColorMapping} />
+        </ToolbarButton>
+        <WorkspaceNewTabMenuContent
+          serverId={serverId}
+          purpose={launchPurpose}
+          host={host}
+          panePanelKinds={panePanelKinds}
+          paneId={paneId}
+        />
+      </DropdownMenu>
+      <DropdownMenu>
+        <ToolbarButton
+          kind="menu"
+          label={t("workspace.tabs.actions.recentlyClosed")}
+          testID="workspace-recent-agents-button"
+          style={placement === "inline" ? styles.inlineNewTabButton : undefined}
+        >
+          <ThemedHistory size={TAB_RAIL_GLYPH_SIZE} uniProps={extraMutedColorMapping} />
+        </ToolbarButton>
+        <WorkspaceRecentAgentsMenuContent serverId={serverId} workspaceId={workspaceId} />
+      </DropdownMenu>
+    </>
   );
 
   return placement === "inline" ? <View style={styles.inlineAddButton}>{menu}</View> : menu;
@@ -278,6 +298,7 @@ function WorkspacePaneToolbarActions({
   showMaximizeAction,
   paneMaximized,
   serverId,
+  workspaceId,
   paneId,
   newTabShortcutKeys,
   onSplitRight,
@@ -292,6 +313,7 @@ function WorkspacePaneToolbarActions({
   showMaximizeAction: boolean;
   paneMaximized: boolean;
   serverId: string;
+  workspaceId: string;
   paneId?: string;
   newTabShortcutKeys: ShortcutKey[][] | null;
   onSplitRight?: () => void;
@@ -330,6 +352,7 @@ function WorkspacePaneToolbarActions({
           launchPurpose={launchPurpose}
           placement="toolbar"
           serverId={serverId}
+          workspaceId={workspaceId}
           paneId={paneId}
           shortcutKeys={newTabShortcutKeys}
         />
@@ -441,6 +464,8 @@ function TabContextMenuItem({
         return <ThemedPencil size={16} uniProps={mutedColorMapping} />;
       case "x":
         return <ThemedX size={16} uniProps={mutedColorMapping} />;
+      case "search":
+        return <ThemedSearch size={16} uniProps={mutedColorMapping} />;
       default:
         return undefined;
     }
@@ -1196,6 +1221,8 @@ function ResolvedWorkspaceDesktopTabsRow({
       reloadAgent: t("workspace.tabs.menu.reloadAgent"),
       reloadAgentTooltip: t("workspace.tabs.menu.reloadAgentTooltip"),
       close: t("workspace.tabs.menu.close"),
+      viewArtifacts: t("workspace.tabs.menu.viewArtifacts", { defaultValue: "View artifacts" }),
+      findInChat: t("workspace.tabs.menu.findInChat"),
     }),
     [t],
   );
@@ -1476,6 +1503,7 @@ function ResolvedWorkspaceDesktopTabsRow({
               launchPurpose={launchPurpose}
               placement="inline"
               serverId={normalizedServerId}
+              workspaceId={normalizedWorkspaceId}
               paneId={paneId}
               shortcutKeys={newTabKeys}
             />
@@ -1498,6 +1526,7 @@ function ResolvedWorkspaceDesktopTabsRow({
         showMaximizeAction={showPaneMaximizeAction}
         paneMaximized={paneMaximized}
         serverId={normalizedServerId}
+        workspaceId={normalizedWorkspaceId}
         paneId={paneId}
         newTabShortcutKeys={newTabKeys}
         onSplitRight={onSplitRight}

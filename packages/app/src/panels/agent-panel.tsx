@@ -26,10 +26,17 @@ import { useAgentStreamTail } from "@/agent-stream/use-agent-stream-tail";
 import { AgentStreamView, type AgentStreamViewHandle } from "@/agent-stream/view";
 import { CHAT_COLUMN_RAIL_DATASET, ChatColumnRailSurface } from "@/chat-rail";
 import { ArchivedAgentCallout } from "@/components/archived-agent-callout";
+import { CompanionFeed } from "@/companion-stream/feed";
+import type { CompanionEntry } from "@getpaseo/protocol/companion-stream";
 import { ComposerDock } from "@/composer/dock";
 import { FileDropZone } from "@/components/file-drop/file-drop-zone";
-import { useRetainedPanelActive } from "@/components/retained-panel";
+import {
+  RetainedPanel,
+  RetainedPanelActivity,
+  useRetainedPanelActive,
+} from "@/components/retained-panel";
 import { RetainedChatContent } from "./retained-chat-content";
+import { AgentViewSwitcher } from "@/components/agent-view-switcher";
 import { Composer } from "@/composer";
 import type { ComposerInputMode } from "@/composer/input-mode";
 import { AgentCommandsProvider } from "@/agent-commands";
@@ -82,6 +89,7 @@ import { PaneSubtitle } from "@/panels/pane-subtitle";
 import { definePanel } from "@/panels/panel-registry";
 import { RenderProfile } from "@/utils/render-profiler";
 import { buildDraftPanelDescriptor } from "@/panels/draft-panel-descriptor";
+import { useHostFeature } from "@/runtime/host-features";
 import { HostRefusalAlert } from "@/hosts/host-refusal-alert";
 import {
   type HostRuntimeConnectionStatus,
@@ -101,6 +109,7 @@ import { type DraftConversation, useDraftTimeline } from "@/composer/draft/timel
 import { AgentTracks } from "@/panels/agent-tracks";
 import { OverlayDismissalScope } from "@/components/ui/overlay-dismissal";
 import { ParentAgentCallout, useParentAgentId } from "@/subagents/parent";
+import { useAgentViewStore } from "@/stores/agent-view-store";
 import { useCreateFlowStore } from "@/stores/create-flow-store";
 import { buildDraftStoreKey, generateDraftId } from "@/stores/draft-keys";
 import {
@@ -140,6 +149,8 @@ interface ChatAgentStateShape {
   options?: Agent["options"];
   controls?: Agent["controls"];
   lastError?: Agent["lastError"] | null;
+  artifacts?: Agent["artifacts"];
+  companionEntries?: Agent["companionEntries"];
 }
 
 interface ChatAgentSelectedState extends ChatAgentStateShape {
@@ -200,6 +211,8 @@ function selectChatAgentState(
     options: agent.options,
     controls: agent.controls,
     lastError: agent.lastError ?? null,
+    artifacts: agent.artifacts,
+    companionEntries: agent.companionEntries,
     archivedAt: agent.archivedAt ?? null,
     requiresAttention: agent.requiresAttention ?? false,
     attentionReason: agent.attentionReason ?? null,
@@ -1160,6 +1173,8 @@ function ChatAgentContent({
   );
 }
 
+const EMPTY_COMPANION_ENTRIES: readonly CompanionEntry[] = [];
+
 const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   serverId,
   workspaceId,
@@ -1218,11 +1233,32 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   onAttentionPromptSend: () => void;
   onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
 }) {
-  const { t } = useTranslation();
   const showsComposer = draft !== null || surfaceShowsComposer(surface);
   // The dock lays out fullscreen for the same session the composer edits in.
   const composerEditingSession = useComposerEditingSession("chat");
   const isComposerFullscreen = useComposerFullscreen(composerEditingSession);
+  const selectedView = useAgentViewStore(
+    (state) => state.selectedViews[`${serverId}:${agentId}`] || "chat",
+  );
+  const setSelectedView = useAgentViewStore((state) => state.setSelectedView);
+  const isChatVisible = selectedView !== "artifacts";
+  const handleSetSelectedView = useCallback(
+    (view: "chat" | "artifacts") => {
+      setSelectedView(serverId, agentId, view);
+    },
+    [serverId, agentId, setSelectedView],
+  );
+  const handleReturnToChat = useCallback(() => {
+    handleSetSelectedView("chat");
+  }, [handleSetSelectedView]);
+  const handleReplyInChat = useCallback(() => {
+    handleReturnToChat();
+    streamViewRef.current?.scrollToBottom("jump-to-bottom");
+  }, [handleReturnToChat, streamViewRef]);
+  // COMPAT(companionStreamPortV1): added in v0.11.0-beta.3-fork, remove after 2027-04-01.
+  // Gate companion controls and mutations once. Supplied file snapshots remain
+  // readable on older hosts without reconstructing a companion stream.
+  const companionStreamSupported = useHostFeature(serverId, "companionStreamPortV1");
   const isWorkspaceRestoring = useWorkspaceArchiveUndoRestoringAgent({
     serverId,
     workspaceId,
@@ -1307,7 +1343,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
         agentId={agentId}
         serverId={serverId}
         surface={surface}
-        isPaneFocused={isPaneFocused}
+        isPaneFocused={isPaneFocused && isChatVisible}
         isArchivingCurrentAgent={isArchivingCurrentAgent}
         isWorkspaceRestoring={isWorkspaceRestoring}
         archivedAt={agentState.archivedAt}
@@ -1347,50 +1383,65 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     return false;
   }, [onAttentionInputFocus]);
   const streamContent = (
-    <View
-      style={animatedStaticStyles.content}
-      pointerEvents="box-none"
-      onStartShouldSetResponderCapture={handleAttentionInteraction}
-    >
-      {showsComposer ? null : <SheetAgentFacts serverId={serverId} agentId={agentId} />}
-      <RenderProfile id={`AgentStreamSection:${agentId}`}>
-        <AgentStreamSection
-          streamViewRef={streamViewRef}
-          serverId={serverId}
-          agentId={agentId}
-          agent={effectiveAgent}
-          draft={draft}
-          routeBottomAnchorRequest={routeBottomAnchorRequest}
-          hasAppliedAuthoritativeHistory={hasAppliedAuthoritativeHistory}
-          isInitialHistoryLoading={isInitialHistoryLoading}
-          revealInitialHistory={hasCachedHistory || showHistorySyncError}
-          reservesTrack={showsTrack}
-          onInitialHistoryVisibilityChange={handleInitialHistoryVisibilityChange}
-          toast={toastApi}
-          onOpenWorkspaceFile={onOpenWorkspaceFile}
-        />
-      </RenderProfile>
-      {showsTrack && !draft ? (
-        <AgentTracks
-          serverId={serverId}
-          workspaceId={workspaceId}
-          agentId={agentId}
-          parentAgentId={parentPillAgentId}
-        />
-      ) : null}
-    </View>
+    <RetainedPanel active={isChatVisible}>
+      <View
+        style={animatedStaticStyles.content}
+        pointerEvents="box-none"
+        onStartShouldSetResponderCapture={handleAttentionInteraction}
+      >
+        {showsComposer ? null : <SheetAgentFacts serverId={serverId} agentId={agentId} />}
+        <RenderProfile id={`AgentStreamSection:${agentId}`}>
+          <AgentStreamSection
+            streamViewRef={streamViewRef}
+            serverId={serverId}
+            agentId={agentId}
+            agent={effectiveAgent}
+            draft={draft}
+            routeBottomAnchorRequest={routeBottomAnchorRequest}
+            hasAppliedAuthoritativeHistory={hasAppliedAuthoritativeHistory}
+            isInitialHistoryLoading={isInitialHistoryLoading}
+            revealInitialHistory={hasCachedHistory || showHistorySyncError}
+            reservesTrack={showsTrack}
+            onInitialHistoryVisibilityChange={handleInitialHistoryVisibilityChange}
+            toast={toastApi}
+            onOpenWorkspaceFile={onOpenWorkspaceFile}
+          />
+        </RenderProfile>
+        {showsTrack && !draft ? (
+          <AgentTracks
+            serverId={serverId}
+            workspaceId={workspaceId}
+            agentId={agentId}
+            parentAgentId={parentPillAgentId}
+          />
+        ) : null}
+      </View>
+    </RetainedPanel>
   );
 
   // Empty space stays box-none so a tap there reaches the dock background, which closes the
   // keyboard. A new agent's draft has no list to claim it.
   const dockContent = (
-    <View style={styles.contentContainer} pointerEvents="box-none">
+    <ChatAgentDockContent
+      selectedView={selectedView}
+      onSelectView={handleSetSelectedView}
+      isChatVisible={isChatVisible}
+      serverId={serverId}
+      agentId={agentId}
+      cwd={cwd}
+      companionEntries={agentState.companionEntries}
+      artifacts={agentState.artifacts}
+      companionStreamSupported={companionStreamSupported}
+      onOpenWorkspaceFile={onOpenWorkspaceFile}
+      onReturnToChat={handleReturnToChat}
+      onReplyInChat={handleReplyInChat}
+      toast={toastApi}
+      showHistorySyncError={showHistorySyncError}
+      isRetryingHistorySync={isRetryingHistorySync}
+      retryTimelineSync={retryTimelineSync}
+    >
       {streamContent}
-
-      {showHistorySyncError ? (
-        <TimelineSyncErrorCallout isRetrying={isRetryingHistorySync} onRetry={retryTimelineSync} />
-      ) : null}
-    </View>
+    </ChatAgentDockContent>
   );
 
   const dockOverlay = (
@@ -1406,6 +1457,20 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     </>
   );
 
+  const composerSlot = (
+    <RetainedPanelActivity active={isChatVisible}>
+      <View
+        collapsable={false}
+        style={[
+          isComposerFullscreen && styles.fullscreenComposer,
+          !isChatVisible && styles.hiddenPane,
+        ]}
+      >
+        {composerSection}
+      </View>
+    </RetainedPanelActivity>
+  );
+
   const dock = (
     <ChatSurface
       serverId={serverId}
@@ -1413,7 +1478,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       fullscreen={isComposerFullscreen}
     >
       {dockContent}
-      {composerSection}
+      {composerSlot}
       {dockOverlay}
     </ChatSurface>
   );
@@ -1435,14 +1500,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       ) : null}
       <View style={styles.root}>
         {dock}
-
-        {isArchivingCurrentAgent ? (
-          <View style={styles.archivingOverlay} testID="agent-archiving-overlay">
-            <ThemedLoadingSpinner size="large" uniProps={foregroundColorMapping} />
-            <Text style={styles.archivingTitle}>{t("agentPanel.states.archivingTitle")}</Text>
-            <Text style={styles.archivingSubtitle}>{t("agentPanel.states.archivingSubtitle")}</Text>
-          </View>
-        ) : null}
+        <ArchivingOverlay isArchivingCurrentAgent={isArchivingCurrentAgent} />
       </View>
     </RewindComposerRestoreProvider>
   );
@@ -1453,6 +1511,68 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     editingSession: composerEditingSession,
     children: content,
   });
+});
+
+const ChatAgentDockContent = memo(function ChatAgentDockContent({
+  selectedView,
+  onSelectView,
+  children,
+  isChatVisible,
+  serverId,
+  agentId,
+  cwd,
+  companionEntries,
+  artifacts,
+  companionStreamSupported,
+  onOpenWorkspaceFile,
+  onReturnToChat,
+  onReplyInChat,
+  toast,
+  showHistorySyncError,
+  isRetryingHistorySync,
+  retryTimelineSync,
+}: {
+  selectedView: React.ComponentProps<typeof AgentViewSwitcher>["value"];
+  onSelectView: React.ComponentProps<typeof AgentViewSwitcher>["onValueChange"];
+  children: ReactNode;
+  isChatVisible: boolean;
+  serverId: string;
+  agentId: string;
+  cwd: string;
+  companionEntries?: readonly CompanionEntry[];
+  artifacts?: React.ComponentProps<typeof CompanionFeed>["artifacts"];
+  companionStreamSupported: boolean;
+  onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
+  onReturnToChat: () => void;
+  onReplyInChat: () => void;
+  toast: ToastApi;
+  showHistorySyncError: boolean;
+  isRetryingHistorySync: boolean;
+  retryTimelineSync: () => void;
+}) {
+  return (
+    <View style={styles.contentContainer} pointerEvents="box-none">
+      <AgentViewSwitcher value={selectedView} onValueChange={onSelectView} />
+      {children}
+      {isChatVisible ? null : (
+        <CompanionFeed
+          serverId={serverId}
+          agentId={agentId}
+          cwd={cwd}
+          entries={companionEntries ?? EMPTY_COMPANION_ENTRIES}
+          artifacts={artifacts ?? []}
+          isSupported={companionStreamSupported}
+          onOpenWorkspaceFile={onOpenWorkspaceFile}
+          onReturnToChat={onReturnToChat}
+          onReplyInChat={onReplyInChat}
+          toast={toast}
+        />
+      )}
+      {showHistorySyncError && isChatVisible ? (
+        <TimelineSyncErrorCallout isRetrying={isRetryingHistorySync} onRetry={retryTimelineSync} />
+      ) : null}
+    </View>
+  );
 });
 
 function useInitialHistoryOverlay(agentId: string, isInitialHistoryLoading: boolean) {
@@ -1526,6 +1646,20 @@ function wrapAgentCommandProvider({
     >
       {children}
     </AgentCommandsProvider>
+  );
+}
+
+function ArchivingOverlay({ isArchivingCurrentAgent }: { isArchivingCurrentAgent: boolean }) {
+  const { t } = useTranslation();
+  if (!isArchivingCurrentAgent) {
+    return null;
+  }
+  return (
+    <View style={styles.archivingOverlay} testID="agent-archiving-overlay">
+      <ThemedLoadingSpinner size="large" uniProps={foregroundColorMapping} />
+      <Text style={styles.archivingTitle}>{t("agentPanel.states.archivingTitle")}</Text>
+      <Text style={styles.archivingSubtitle}>{t("agentPanel.states.archivingSubtitle")}</Text>
+    </View>
   );
 }
 
@@ -2160,6 +2294,8 @@ const styles = StyleSheet.create((theme) => ({
     overflow: "hidden",
     ...(isWeb ? { userSelect: "none" as const } : {}),
   },
+  fullscreenComposer: { flex: 1, minHeight: 0 },
+  hiddenPane: { display: "none" },
   timelineSyncCalloutRail: {
     width: "100%",
     alignItems: "center",

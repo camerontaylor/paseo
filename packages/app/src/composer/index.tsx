@@ -1052,9 +1052,15 @@ function offersVoiceMode(input: {
   isVoiceModeForAgent: boolean;
   hasAgent: boolean;
   isAgentRunning: boolean;
+  supportsVoiceConcurrentInput: boolean;
   showVoice: boolean;
 }): boolean {
-  return input.showVoice && !input.isVoiceModeForAgent && input.hasAgent && !input.isAgentRunning;
+  return (
+    input.showVoice &&
+    !input.isVoiceModeForAgent &&
+    input.hasAgent &&
+    (!input.isAgentRunning || input.supportsVoiceConcurrentInput)
+  );
 }
 
 function ComposerVoiceModeButton({
@@ -1306,6 +1312,10 @@ function ComposerContentImpl({
   const checkoutStatusQuery = useCheckoutStatusQuery({ serverId, cwd });
   const supportsForgeSearch = useSessionStore(
     (state) => state.sessions[serverId]?.serverInfo?.features?.forgeSearch === true,
+  );
+  // COMPAT(durableVoiceInputV1): fork feature (TM-04), added on 2026-10-08; keep while stock peers are supported.
+  const supportsVoiceConcurrentInput = useSessionStore(
+    (state) => state.sessions[serverId]?.serverInfo?.features?.durableVoiceInputV1 === true,
   );
   const forgeAutoAttachRef = useRef<ReturnType<typeof useComposerForgeAutoAttach>>(null);
   const [isForgeResolving, setIsForgeResolving] = useState(false);
@@ -2168,6 +2178,7 @@ function ComposerContentImpl({
         isVoiceModeForAgent,
         hasAgent,
         isAgentRunning,
+        supportsVoiceConcurrentInput,
         showVoice: mode.showVoice,
       }) ? (
         <View style={styles.rightControls}>
@@ -2192,6 +2203,7 @@ function ComposerContentImpl({
       isVoiceSwitching,
       mode.showVoice,
       realtimeVoiceButtonStyle,
+      supportsVoiceConcurrentInput,
       t,
       voiceToggleKeys,
     ],

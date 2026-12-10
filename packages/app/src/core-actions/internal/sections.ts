@@ -36,6 +36,11 @@ const SHORTCUT_SECTIONS: readonly ShortcutSectionDefinition[] = [
       },
       { actionId: "paseo/settings.toggle", labelKey: "settings.shortcuts.help.toggleSettings" },
       { actionId: "paseo/theme.cycle", labelKey: "settings.shortcuts.help.cycleTheme" },
+      { actionId: "paseo/navigation.back", labelKey: "settings.shortcuts.help.historyBack" },
+      {
+        actionId: "paseo/navigation.forward",
+        labelKey: "settings.shortcuts.help.historyForward",
+      },
     ],
   },
   {

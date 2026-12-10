@@ -54,6 +54,7 @@ import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-messag
 import type {
   AgentRefreshedStatusPayloadSchema,
   CheckoutRenameBranchResponseSchema,
+  CheckoutBaseRefSetResponseSchema,
   RenameTerminalResponseSchema,
   RestartRequestedStatusPayloadSchema,
   ShutdownRequestedStatusPayloadSchema,
@@ -712,6 +713,8 @@ export interface SendMessageOptions {
   sourceAgentServerId?: string;
   sessionMode?: string;
   messageId?: string;
+  /** Explicit skill selection: a name selects, `null` clears, omission leaves it unchanged. */
+  skill?: string | null;
   /**
    * Agent sources default to queue: wait for the running turn to end. Non-agent sources default to
    * interrupt and may also pass steer or queue.
@@ -843,6 +846,7 @@ type CheckoutPrStatusPayload = CheckoutPrStatusResponse["payload"];
 type PullRequestTimelinePayload = PullRequestTimelineResponse["payload"];
 type CheckoutSwitchBranchPayload = CheckoutSwitchBranchResponse["payload"];
 export type RenameBranchResult = z.infer<typeof CheckoutRenameBranchResponseSchema>["payload"];
+export type SetCheckoutBaseRefResult = z.infer<typeof CheckoutBaseRefSetResponseSchema>["payload"];
 type StashSavePayload = StashSaveResponse["payload"];
 type StashPopPayload = StashPopResponse["payload"];
 type StashListPayload = StashListResponse["payload"];
@@ -1250,6 +1254,11 @@ export interface RenameBranchInput {
   branch: string;
   requestId?: string;
 }
+export interface SetCheckoutBaseRefInput {
+  cwd: string;
+  baseRef: string;
+  requestId?: string;
+}
 export interface RenameTerminalInput {
   terminalId: string;
   title: string;
@@ -1643,6 +1652,12 @@ type PingProbeRole = "latency" | "heartbeat" | "foreground";
 // COMPAT(providerUsageList): added in v0.1.98, remove after 2027-03-26.
 export function supportsUsageReports(features: ServerInfoStatusPayload["features"]): boolean {
   return features?.usageSources === true || features?.providerUsageList === true;
+}
+
+/** Identifies the voice attachment a voice message belongs to. */
+export interface VoiceTransport {
+  attachmentId: string;
+  generation: string;
 }
 
 export class TerminalKeepUnsupportedError extends Error {
@@ -3255,11 +3270,26 @@ export class DaemonClientCore {
       "session.events.set_subscription.response",
       {
         type: "session.events.set_subscription.request",
-        events,
+        events: this.filterSupportedEventSelectors(events),
         notifications: options?.notifications,
       },
       options,
     );
+  }
+
+  private filterSupportedEventSelectors(
+    events: readonly SessionEventSubscription[],
+  ): SessionEventSubscription[] {
+    return events.filter((event) => {
+      // COMPAT(sideConversations): retain legacy selectors in the wire schema only.
+      if (
+        event === "agent.side_conversation.update" ||
+        event === "agent.side_conversation.removed"
+      ) {
+        return false;
+      }
+      return true;
+    });
   }
 
   observeAgents(
@@ -4107,6 +4137,69 @@ export class DaemonClientCore {
     }
   }
 
+  async detachProviderSession(agentId: string): Promise<void> {
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.provider.detach.response">({
+        message: {
+          type: "agent.provider.detach.request",
+          agentId,
+        },
+      });
+    if (!payload.accepted) {
+      throw new Error(payload.error ?? "detachProviderSession rejected");
+    }
+  }
+
+  async updateCompanionEntry(input: {
+    agentId: string;
+    entryId?: string;
+    action: "update_status" | "add_pin" | "remove_pin" | "add_q_and_a";
+    status?: "open" | "reviewed" | "done";
+    text?: string;
+    answerText?: string;
+    sourceId?: string;
+  }): Promise<void> {
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.companion.update_entry.response">({
+        message: {
+          type: "agent.companion.update_entry.request",
+          agentId: input.agentId,
+          entryId: input.entryId,
+          action: input.action,
+          status: input.status,
+          text: input.text,
+          answerText: input.answerText,
+          sourceId: input.sourceId,
+        },
+      });
+    if (!payload.accepted) {
+      throw new Error(payload.error ?? "updateCompanionEntry rejected");
+    }
+  }
+
+  /**
+   * Backfills an agent's artifact feed from files already on disk. Needed for
+   * agents whose work predates the artifact feed, whose feeds are otherwise
+   * permanently empty.
+   */
+  async scanAgentArtifacts(
+    agentId: string,
+    options?: { limit?: number },
+  ): Promise<{ addedOrUpdated: number; total: number }> {
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.artifacts.scan.response">({
+        message: {
+          type: "agent.artifacts.scan.request",
+          agentId,
+          ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        },
+      });
+    if (!payload.accepted) {
+      throw new Error(payload.error ?? "scanAgentArtifacts rejected");
+    }
+    return { addedOrUpdated: payload.addedOrUpdated, total: payload.total };
+  }
+
   async updateAgent(
     agentId: string,
     updates: { name?: string; labels?: Record<string, string> },
@@ -4839,6 +4932,7 @@ export class DaemonClientCore {
       sourceAgentId: options.sourceAgentId,
       sourceAgentServerId: options.sourceAgentServerId,
       sessionMode: options.sessionMode,
+      ...(options.skill === undefined ? {} : { skill: options.skill }),
       ...(messageId ? { messageId } : {}),
       activeTurnBehavior,
       images: options.images,
@@ -5338,12 +5432,23 @@ export class DaemonClientCore {
   // Audio / Voice
   // ============================================================================
 
-  async setVoiceMode(enabled: boolean, agentId?: string): Promise<SetVoiceModePayload> {
+  async setVoiceMode(
+    enabled: boolean,
+    agentId?: string,
+    input?: {
+      /** Voice attachment identity; the host binds its transport generation to it. */
+      attachmentId?: string;
+      /** Supplied when an existing attachment reclaims itself after a reconnect. */
+      generation?: string;
+    },
+  ): Promise<SetVoiceModePayload> {
     const requestId = this.createRequestId();
     const message = this.codec.parseInbound({
       type: "set_voice_mode",
       enabled,
       ...(agentId ? { agentId } : {}),
+      ...(input?.attachmentId ? { attachmentId: input.attachmentId } : {}),
+      ...(input?.generation ? { generation: input.generation } : {}),
       requestId,
     });
     const response = await this.sendRequest({
@@ -5369,8 +5474,42 @@ export class DaemonClientCore {
     return response;
   }
 
-  async sendVoiceAudioChunk(audio: string, format: string, isLast = false): Promise<void> {
-    return this.sendSessionMessageStrict({ type: "voice_audio_chunk", audio, format, isLast });
+  async sendVoiceAudioChunk(
+    audio: string,
+    format: string,
+    isLast = false,
+    transport?: VoiceTransport,
+  ): Promise<void> {
+    return this.sendSessionMessageStrict({
+      type: "voice_audio_chunk",
+      audio,
+      format,
+      isLast,
+      ...transport,
+    });
+  }
+
+  /** Reads this attachment's delivery receipts so the panel can show truthful state. */
+  async readVoiceInputReceipts(input: {
+    agentId: string;
+    attachmentId: string;
+    generation: string;
+    after?: string;
+    limit?: number;
+  }): Promise<
+    Extract<SessionOutboundMessage, { type: "voice.input.receipts.read.response" }>["payload"]
+  > {
+    const requestId = this.createRequestId();
+    const response = await this.sendRequest({
+      requestId,
+      message: { type: "voice.input.receipts.read.request", requestId, ...input },
+      select: (msg) =>
+        msg.type === "voice.input.receipts.read.response" && msg.payload.requestId === requestId
+          ? msg.payload
+          : null,
+    });
+    if (response.error) throw new Error(response.error);
+    return response;
   }
 
   async startDictationStream(dictationId: string, format: string): Promise<void> {
@@ -5592,12 +5731,17 @@ export class DaemonClientCore {
     this.sendSessionMessageStrict({ type: "dictation_stream_cancel", dictationId });
   }
 
-  async abortRequest(): Promise<void> {
-    this.sendSessionMessage({ type: "abort_request" });
+  async abortRequest(transport?: VoiceTransport): Promise<void> {
+    this.sendSessionMessage({ type: "abort_request", ...transport });
   }
 
-  async audioPlayed(id: string): Promise<void> {
-    this.sendSessionMessage({ type: "audio_played", id });
+  async audioPlayed(id: string, error?: string, transport?: VoiceTransport): Promise<void> {
+    this.sendSessionMessageStrict({
+      type: "audio_played",
+      id,
+      ...(error !== undefined ? { error } : {}),
+      ...transport,
+    });
   }
 
   // ============================================================================
@@ -6043,6 +6187,19 @@ export class DaemonClientCore {
         branch: input.branch,
       },
       responseType: "checkout.rename_branch.response",
+    });
+  }
+
+  async setCheckoutBaseRef(input: SetCheckoutBaseRefInput): Promise<SetCheckoutBaseRefResult> {
+    this.requireCheckoutBaseRefSupport();
+    return this.sendCorrelatedSessionRequest({
+      requestId: input.requestId,
+      message: {
+        type: "checkout.base_ref.set.request",
+        cwd: input.cwd,
+        baseRef: input.baseRef,
+      },
+      responseType: "checkout.base_ref.set.response",
     });
   }
 
@@ -7243,6 +7400,9 @@ export class DaemonClientCore {
         requestId,
         message: {
           type: "usage.list_reports.request",
+          // COMPAT(usageReportsStreaming): added in v0.11.1, remove after 2027-04-08.
+          // A host that does not stream answers with the full list in its response instead.
+          streaming: features?.usageReportsStreaming === true ? true : undefined,
           requestId,
           forceRefresh: options?.forceRefresh,
           reportIds: options?.reportIds,
@@ -7253,7 +7413,15 @@ export class DaemonClientCore {
             ? message.payload
             : null,
       });
-      if (response.error !== null) throw new Error(response.error);
+      // COMPAT(usageReportsStreaming): added in v0.11.1, remove after 2027-04-08.
+      // A host that answers without an `error` field reports no failure.
+      if (response.error) throw new Error(response.error);
+      // COMPAT(usageReportsStreaming): added in v0.11.1, remove after 2027-04-08 once all hosts advertise usageReportsStreaming.
+      // beta.3 hosts send reports in the response; later hosts stream updates and send none.
+      if (response.reports !== undefined) {
+        if (reports.length === 0) response.reports.forEach((report) => onReport?.(report));
+        return { requestId, reports: response.reports };
+      }
       return { requestId, reports };
     } finally {
       active = false;
@@ -8245,6 +8413,14 @@ export class DaemonClientCore {
     // COMPAT(daemonConfigReload): added in v0.4.0, remove gate after 2027-02-14.
     if (this.lastServerInfoMessage?.features?.daemonConfigReload !== true) {
       throw new Error("Update the host to reload daemon configuration.");
+    }
+  }
+
+  private requireCheckoutBaseRefSupport(): void {
+    // COMPAT(checkoutBaseRefSet): added in fork v0.10.1, remove after 2027-09-30. An older
+    // daemon cannot parse the request, so the client must not send it.
+    if (this.lastServerInfoMessage?.features?.checkoutBaseRefSet !== true) {
+      throw new Error("Update the host to change the comparison base.");
     }
   }
 

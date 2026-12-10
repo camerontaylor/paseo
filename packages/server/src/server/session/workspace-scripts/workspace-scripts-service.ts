@@ -9,6 +9,7 @@ import type {
 } from "../../messages.js";
 import type { TerminalManager } from "../../../terminal/terminal-manager.js";
 import type { WorkspaceScriptRuntimeStore } from "../../workspace-script-runtime-store.js";
+import { discoverPackageScripts } from "../../workspace-scripts/package-scripts.js";
 import type { ScriptHealthState } from "../../script-health-monitor.js";
 import type {
   PersistedProjectRecord,
@@ -144,8 +145,13 @@ export function createWorkspaceScriptsService(deps: {
   }
 
   async function list(workspaceId: string): Promise<WorkspaceScriptPayload[]> {
-    requireAvailable();
+    const available = requireAvailable();
     const workspace = await getWorkspace(workspaceId);
+    // Discovery runs on demand: the run menu asks for the list, sidebar snapshots never do.
+    available.runtimeStore.setPackageScripts(
+      workspaceId,
+      await discoverPackageScripts(workspace.cwd, logger),
+    );
     return buildSnapshot(workspace);
   }
 

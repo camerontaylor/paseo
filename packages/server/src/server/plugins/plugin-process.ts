@@ -408,6 +408,8 @@ export function createPluginWorker(options: {
       catalogRefresh: provider.catalogRefresh,
       hasCatalogCacheKey: provider.getCatalogCacheKey !== undefined,
       hasStatus: provider.status !== undefined,
+      supportsSystemPrompt: provider.supportsSystemPrompt,
+      restoresSessionConfig: provider.restoresSessionConfig,
       installation: provider.installation
         ? {
             installUrl: provider.installation.installUrl,

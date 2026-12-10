@@ -19,7 +19,10 @@ import { useProviderIcon } from "@/components/provider-icons";
 import { ModelBrowser, useModelBrowser } from "@/components/model-browser";
 import { ComposerToolbarGlyph } from "@/composer/agent-controls/glyph";
 import { resolveModelTriggerLabels } from "@/composer/agent-controls/layout";
-import type { ProviderSelectorProvider } from "@/provider-selection/provider-selection";
+import {
+  resolveProviderIconId,
+  type ProviderSelectorProvider,
+} from "@/provider-selection/provider-selection";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { hasSoftwareKeyboard } from "@/keyboard";
 import { readMeasuredWidth } from "@/hooks/use-container-width";
@@ -192,7 +195,7 @@ export function CompactModelSheet({
     profiles,
     serverId,
   });
-  const ModelIcon = useProviderIcon(selectedProvider, serverId);
+  const ModelIcon = useProviderIcon(resolveProviderIconId(providers, selectedProvider), serverId);
   const hasSelectedProvider = selectedProvider.trim().length > 0;
 
   const open = useCallback(() => {

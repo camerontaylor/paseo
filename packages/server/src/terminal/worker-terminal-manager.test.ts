@@ -2111,7 +2111,7 @@ it("completes a replay larger than the socket budget while a sibling stays usabl
       completed = message.ok;
   });
   try {
-    framed.send({ type: "hello", secret: record!.secret, protocolVersion: 5 });
+    framed.send({ type: "hello", secret: record!.secret, protocolVersion: 6 });
     await waitForCondition(() => began, 10000);
     framed.send({
       type: "send",

@@ -44,6 +44,8 @@ import {
 import type { UsageReportEntry } from "@getpaseo/protocol/messages";
 
 const BUILTIN_PROVIDER_ID_SET: ReadonlySet<string> = new Set(BUILTIN_PROVIDER_IDS);
+/** Built-in sources a configured provider's accounts can also be discovered under. */
+const ACCOUNT_USAGE_SOURCES: ReadonlySet<string> = new Set(["claude", "codex", "copilot"]);
 
 interface PluginRuntimePort {
   sessionAttachments?: PluginRuntime["sessionAttachments"];
@@ -310,6 +312,11 @@ export class PluginService {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    // A configured provider's accounts are discovered from its own env, so editing or renaming one
+    // has to drop the account usage rows built from the old config.
+    this.configStore.onFieldChange("providers", () =>
+      this.usageSources.invalidateReports((id) => ACCOUNT_USAGE_SOURCES.has(id.split(":")[0]!)),
+    );
     const config = this.configStore.get();
     this.globalStartsBlocked = config.pluginsEnabled !== true;
     await this.builtinPlugins.load(async (plugin) => {

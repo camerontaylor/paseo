@@ -219,29 +219,33 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
   useEffect(() => {
     const unregister = voiceRuntime?.registerSession({
       serverId,
-      setVoiceMode: async (enabled, agentId) => {
+      setVoiceMode: async (enabled, agentId, input) => {
         if (!client) {
           throw new Error(t("common.errors.daemonUnavailable"));
         }
-        await client.setVoiceMode(enabled, agentId);
+        return client.setVoiceMode(enabled, agentId, input);
       },
-      sendVoiceAudioChunk: async (audioData, mimeType) => {
+      sendVoiceAudioChunk: async (audioData, mimeType, transport) => {
         if (!client) {
           throw new Error(t("common.errors.daemonUnavailable"));
         }
-        await client.sendVoiceAudioChunk(audioData, mimeType);
+        await client.sendVoiceAudioChunk(audioData, mimeType, false, transport);
       },
-      audioPlayed: async (chunkId) => {
+      audioPlayed: async (chunkId, error, transport) => {
         if (!client) {
           throw new Error(t("common.errors.daemonUnavailable"));
         }
-        await client.audioPlayed(chunkId);
+        await client.audioPlayed(chunkId, error, transport);
       },
-      abortRequest: async () => {
+      readVoiceInputReceipts: async (input) => {
+        if (!client) throw new Error(t("common.errors.daemonUnavailable"));
+        return client.readVoiceInputReceipts(input);
+      },
+      abortRequest: async (transport) => {
         if (!client) {
           throw new Error(t("common.errors.daemonUnavailable"));
         }
-        await client.abortRequest();
+        await client.abortRequest(transport);
       },
       setAssistantAudioPlaying: (isPlaying) => {
         setIsPlayingAudio(serverId, isPlaying);
@@ -253,6 +257,45 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
   useEffect(() => {
     voiceRuntime?.updateSessionConnection(serverId, isConnected);
   }, [isConnected, serverId, voiceRuntime]);
+
+  useEffect(() => {
+    if (!voiceRuntime) return;
+    const runtime = voiceRuntime;
+    let release = () => {};
+    let observedAgentId: string | null = null;
+    function synchronizeVoiceQueueObservation() {
+      const snapshot = runtime.getSnapshot();
+      const supported =
+        useSessionStore.getState().sessions[serverId]?.serverInfo?.features?.durableVoiceInputV1 ===
+        true;
+      const agentId =
+        snapshot.isVoiceMode && snapshot.activeServerId === serverId && supported
+          ? (snapshot.activeAgentId ?? null)
+          : null;
+      if (agentId === observedAgentId) return;
+      observedAgentId = agentId;
+      release();
+      release = () => {};
+      if (!agentId) return;
+      // The queue update event carries no agent id, so watch this agent's own queue
+      // collection and reconcile the spoken-input receipts whenever it changes.
+      let unsubscribe: (() => void) | null = null;
+      try {
+        unsubscribe = client
+          .agentQueue(agentId)
+          .subscribe(() => runtime.onQueueChanged(serverId, agentId));
+      } catch {
+        return;
+      }
+      release = () => unsubscribe?.();
+    }
+    synchronizeVoiceQueueObservation();
+    const unsubscribe = voiceRuntime.subscribe(synchronizeVoiceQueueObservation);
+    return () => {
+      unsubscribe();
+      release();
+    };
+  }, [client, serverId, voiceRuntime]);
 
   // If the client drops mid-initialization, clear pending flags
   useEffect(() => {
@@ -429,6 +472,9 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
       },
     });
 
+    // The daemon drops threads on archive, reload, and history clear. Without this the row stays
+    // in the subagents track and its tab opens a thread nothing on the host still has.
+
     const unsubCheckoutStatusUpdate = onFeed("checkout_status_update", (message) => {
       if (message.type !== "checkout_status_update") return;
       applyCheckoutStatusUpdateFromEvent({ queryClient, serverId, message });
@@ -556,11 +602,18 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
       if (message.type !== "transcription_result") return;
 
       const transcriptText = message.payload.text.trim();
-      voiceRuntime?.onTranscriptionResult(serverId, transcriptText);
+      voiceRuntime?.onTranscriptionResult(serverId, transcriptText, message.payload);
     });
 
     const unsubVoiceInputState = client.on("voice_input_state", (message) => {
       if (message.type !== "voice_input_state") return;
+      if (voiceRuntime && !voiceRuntime.acceptsVoiceTransport(serverId, message.payload)) return;
+      if (message.payload.error) {
+        voiceRuntime?.onInputError(serverId, message.payload.error);
+      }
+      if (message.payload.recognitionIssue) {
+        voiceRuntime?.onRecognitionIssue(serverId, message.payload.recognitionIssue);
+      }
       voiceRuntime?.onServerSpeechStateChanged(serverId, message.payload.isSpeaking);
     });
 

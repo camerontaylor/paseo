@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { reloadActiveBrowserOrWindow } from "./menu.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("electron", () => ({ app: { name: "Paseo" } }));
+
+import { buildApplicationMenuTemplate, reloadActiveBrowserOrWindow } from "./menu.js";
 
 class FakeWebContents {
   public readonly reloads: string[] = [];
@@ -66,5 +69,38 @@ describe("reloadActiveBrowserOrWindow", () => {
     expect(browserReloads.firstBrowser.reloads).toEqual([]);
     expect(browserReloads.secondBrowser.reloads).toEqual(["force-reload"]);
     expect(browserReloads.secondWindow.webContents.reloads).toEqual([]);
+  });
+});
+
+describe("buildApplicationMenuTemplate", () => {
+  const originalPlatform = process.platform;
+
+  afterEach(() => {
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+  });
+
+  function windowMenu(platform: NodeJS.Platform) {
+    Object.defineProperty(process, "platform", { value: platform });
+    const template = buildApplicationMenuTemplate({ onNewWindow: () => {} }, false);
+    return template.find((item) => item.label === "Window");
+  }
+
+  it("registers the macOS Window menu while keeping Paseo's items", () => {
+    const menu = windowMenu("darwin");
+
+    expect(menu?.role).toBe("window");
+    expect(menu?.submenu).toEqual([
+      { role: "minimize" },
+      { role: "zoom" },
+      { type: "separator" },
+      { role: "front" },
+    ]);
+  });
+
+  it("keeps Close in the Window menu on other platforms", () => {
+    const menu = windowMenu("linux");
+
+    expect(menu?.role).toBe("window");
+    expect(menu?.submenu).toEqual([{ role: "minimize" }, { role: "zoom" }, { role: "close" }]);
   });
 });
