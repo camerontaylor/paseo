@@ -1,7 +1,13 @@
 import { DiffSession } from "./diff/index.js";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-messages/index.js";
-import { AgentDirectory, type BackgroundVisibility } from "./agent/directory.js";
+import {
+  AgentDirectory,
+  agentQueryMatchClass,
+  createFetchAgentsPager,
+  matchesAgentSnapshotFilters,
+  type BackgroundVisibility,
+} from "./agent/directory.js";
 import { ConnectedHostSession } from "./connected-hosts/index.js";
 import {
   closeWorkspaceServiceTunnels,
@@ -85,14 +91,13 @@ import type {
 import type { TerminalSession } from "../terminal/terminal.js";
 import { TerminalSessionController } from "../terminal/terminal-session-controller.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
-import type { BinaryFrame } from "@getpaseo/protocol/binary-frames/index";
 import {
+  type BinaryFrame,
   encodePluginEventFrame,
   encodePluginOutputFrame,
-  PluginFrameOpcode,
 } from "@getpaseo/protocol/binary-frames/index";
 import { CursorError } from "./pagination/cursor.js";
-import { SortablePager, type SortSpec } from "./pagination/sortable-pager.js";
+import { type SortSpec } from "./pagination/sortable-pager.js";
 import { matchesAgentHistoryQuery } from "./agent-history-search.js";
 import type { SpeechToTextProvider, TextToSpeechProvider } from "./speech/speech-provider.js";
 import type { TurnDetectionProvider } from "./speech/turn-detection-provider.js";
@@ -128,7 +133,6 @@ import {
 import { toWireDaemonConfig, type DaemonConfigStore } from "./daemon-config-store.js";
 import { releaseWorkspaceServicePortPlan } from "./workspace-service-port-registry.js";
 import { getErrorMessage, getErrorMessageOr } from "@getpaseo/protocol/error-utils";
-import { getAgentStatusPriority } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { applyRecordPatch } from "./record-patch.js";
 import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
@@ -192,6 +196,7 @@ import {
   buildAgentPrompt,
   resolveAgentPrompt,
   type ResolvedAgentPrompt,
+  type WorkspaceNamingContext,
 } from "./agent/prompt-attachments.js";
 import type { StructuredGenerationDaemonConfig } from "./agent/structured-generation-providers.js";
 import {
@@ -210,11 +215,7 @@ import {
 } from "./agent/import-sessions.js";
 import { listProjectSuggestions, ProjectSuggestionsRequestError } from "./project-suggestions.js";
 import { DaemonStateGuard } from "./daemon-state-guard.js";
-import {
-  checkoutLiteFromGitSnapshot,
-  checkoutFromPersistedWorkspacePlacement,
-  deriveWorkspaceDisplayName,
-} from "./workspace-registry-model.js";
+import { checkoutFromPersistedWorkspacePlacement } from "./workspace-registry-model.js";
 import { resolveWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
   resolveProjectDisplayName,
@@ -308,6 +309,9 @@ import {
 } from "../services/github-service.js";
 import type { ForgeService } from "../services/forge-service.js";
 import {
+  compareWorkspaceObservationPriority,
+  projectWorkspaceDescriptorRecord,
+  resolveWorkspaceDescriptorName,
   resolveWorkspaceRootAgent,
   summarizeFetchWorkspacesEntries,
   workspaceIdsOnCheckout,
@@ -353,7 +357,8 @@ function resolveWorkspaceArchiveOperations(
 ): WorkspaceArchiveOperations {
   return operations ?? new WorkspaceArchiveOperations();
 }
-import { WorktreeRequestError, toWorktreeWireError } from "./worktree-errors.js";
+import { WorktreeRequestError } from "./worktree-errors.js";
+import { toWireError } from "./wire-error.js";
 import { parseGitRemoteLocation } from "@getpaseo/protocol/git-remote";
 import {
   createProjectDirectory,
@@ -422,8 +427,6 @@ function abandonAgentDeleteIfSupported(agentStorage: AgentStorage, agentId: stri
     (agentStorage as DeleteFencedAgentStorage).abandonDelete(agentId);
   }
 }
-
-const FETCH_AGENTS_SORT_KEYS = ["status_priority", "created_at", "updated_at", "title"] as const;
 
 export function resolveWaitForFinishError(options: {
   status: "permission" | "error" | "idle";
@@ -715,6 +718,11 @@ export interface SessionOptions {
     includeInternal?: boolean;
   }) => import("@getpaseo/protocol/messages").DaemonClientsSnapshot;
   observeConnectedClients?: (listener: () => void) => () => void;
+  getPasswordStatus?: () => { configured: boolean; managedByEnv: boolean };
+  setDaemonPassword?: (input: {
+    password: string | null;
+    currentPassword?: string;
+  }) => Promise<{ passwordConfigured: boolean; disconnectedSessionCount: number }>;
 }
 
 export type SessionLifecycleIntent =
@@ -796,6 +804,13 @@ function resolveWorkspaceLabelService(
   service: WorkspaceLabelService | undefined,
 ): WorkspaceLabelService | null {
   return service ?? null;
+}
+
+function withInlineImageCount(
+  context: FirstAgentContext,
+  images: AgentCreateRequest["images"],
+): WorkspaceNamingContext {
+  return images?.length ? { ...context, imageCount: images.length } : context;
 }
 
 function hasInitialCreationPrompt(
@@ -1350,6 +1365,8 @@ export class Session {
       getWebSocketRuntimeMetrics,
       listConnectedClients: options.listConnectedClients,
       observeConnectedClients: options.observeConnectedClients,
+      getPasswordStatus: options.getPasswordStatus,
+      setDaemonPassword: options.setDaemonPassword,
       getObservationMetrics: () => ({
         Registrations: this.delivery.registrationCount,
         "Source registrations": this.delivery.sourceRegistrationCount(),
@@ -1408,6 +1425,9 @@ export class Session {
       manager: this.agentManager,
       storage: this.agentStorage,
       workspaces: this.workspaceRegistry,
+      listWorkspaceProjectKeys: (workspaceIds) => this.listWorkspaceProjectKeys(workspaceIds),
+      resolveProjectPlacement: (workspaceId) =>
+        this.buildProjectPlacementForWorkspaceId(workspaceId),
       projectLive: (agent) => this.buildAgentPayload(agent),
       projectStored: (record) => this.buildStoredAgentPayload(record),
       isProviderVisible: (provider) => this.isProviderVisibleToClient(provider),
@@ -1454,8 +1474,7 @@ export class Session {
       agentStorage: this.agentStorage,
       github: this.github,
       workspaceGitService: this.workspaceGitService,
-      createPaseoWorktreeWorkflow: (input, workflowOptions) =>
-        this.createPaseoWorktreeWorkflow(input, workflowOptions),
+      createPaseoWorktreeWorkflow: (input) => this.createPaseoWorktreeWorkflow(input),
       archiveAgentForClose: (agentId) => this.archiveAgentForClose(agentId),
       findWorkspaceIdForCwd: (cwd) => this.findWorkspaceIdForCwd(cwd),
       listActiveWorkspaces: () => this.listActiveWorkspaceRefs(),
@@ -1523,6 +1542,10 @@ export class Session {
       isProviderVisibleToClient: (provider) => this.isProviderVisibleToClient(provider),
       resolveWorkspaceName: (workspace, nameOptions) =>
         this.resolveWorkspaceDescriptorName(workspace, nameOptions),
+      resolveWorkspaceBranch: (workspace) =>
+        this.workspaceRuntimeStore.get(workspace.cwd)?.git.currentBranch ??
+        workspace.branch ??
+        null,
       buildWorkspaceDescriptor: (input) => this.buildWorkspaceDescriptor(input),
     });
 
@@ -2673,6 +2696,32 @@ export class Session {
     return this.buildProjectPlacementForWorkspace(workspace, project);
   }
 
+  private async listWorkspaceProjectKeys(
+    workspaceIds: readonly string[],
+  ): Promise<Map<string, string>> {
+    const uniqueWorkspaceIds = [...new Set(workspaceIds)];
+    const workspaces = await Promise.all(
+      uniqueWorkspaceIds.map((workspaceId) => this.workspaceRegistry.get(workspaceId)),
+    );
+    const validWorkspaces = workspaces.filter(
+      (workspace): workspace is PersistedWorkspaceRecord => workspace !== null,
+    );
+    const uniqueProjectIds = [...new Set(validWorkspaces.map((workspace) => workspace.projectId))];
+    const projects = await Promise.all(
+      uniqueProjectIds.map((projectId) => this.projectRegistry.get(projectId)),
+    );
+    const validProjectIds = new Set(
+      uniqueProjectIds.filter((_, index) => projects[index] !== null),
+    );
+    const keysByWorkspaceId = new Map<string, string>();
+    for (const workspace of validWorkspaces) {
+      if (validProjectIds.has(workspace.projectId)) {
+        keysByWorkspaceId.set(workspace.workspaceId, workspace.projectId);
+      }
+    }
+    return keysByWorkspaceId;
+  }
+
   /**
    * Main entry point for processing session messages
    */
@@ -3646,6 +3695,8 @@ export class Session {
         return this.daemonSession.handleGetPairingOfferRequest(msg);
       case "daemon.config.reload.request":
         return this.daemonSession.handleConfigReloadRequest(msg);
+      case "daemon.auth.password.set.request":
+        return this.daemonSession.handleSetPasswordRequest(msg);
       case "hub.management.daemon.connect.request":
       case "hub.management.daemon.get_status.request":
       case "hub.management.daemon.disconnect.request":
@@ -3741,6 +3792,8 @@ export class Session {
     switch (msg.type) {
       case "fetch_workspaces_request":
         return this.handleFetchWorkspacesRequest(msg);
+      case "fetch_workspace_request":
+        return this.handleFetchWorkspaceRequest(msg);
       case "project.list.request":
         return this.handleProjectListRequest(msg);
       case "project.suggestions.request":
@@ -3987,25 +4040,12 @@ export class Session {
     return this.sessionId;
   }
 
-  public async handleBinaryFrame(binaryFrame: BinaryFrame, source: object): Promise<void> {
+  public async handleBinaryFrame(
+    binaryFrame: Exclude<BinaryFrame, { kind: "plugin" }>,
+    source: object,
+  ): Promise<void> {
     if (binaryFrame.kind === "host_route") {
       this.connectedHostSession?.binary(binaryFrame.frame, source);
-      return;
-    }
-    if (binaryFrame.kind === "plugin") {
-      const frame = binaryFrame.frame;
-      // The binary form of plugin.rpc.invoke.request; it authorizes and replies like the JSON form.
-      if (frame.opcode !== PluginFrameOpcode.Input) return;
-      await this.handleMessage(
-        {
-          type: "plugin.rpc.invoke.request",
-          requestId: frame.requestId,
-          pluginId: frame.pluginId,
-          method: frame.method,
-          input: frame.payload,
-        },
-        source,
-      );
       return;
     }
     if (!this.authorization.allowsPermission("workspace.write")) {
@@ -5078,17 +5118,8 @@ export class Session {
           const record = await this.agentStorage.get(id);
           return record ? this.buildStoredAgentPayload(record) : null;
         },
-        createAgent: async (id, _workspace, onReady) => {
-          try {
-            return await this.createSessionAgent(
-              { ...request, type: "create_agent_request" },
-              id,
-              onReady,
-            );
-          } catch (error) {
-            throw new WorktreeRequestError(toWorktreeWireError(error));
-          }
-        },
+        createAgent: (id, _workspace, onReady) =>
+          this.createSessionAgent({ ...request, type: "create_agent_request" }, id, onReady),
       },
       observer,
     );
@@ -5177,7 +5208,10 @@ export class Session {
               {
                 ...request,
                 firstAgentContext: agentInput
-                  ? { prompt: agentInput.initialPrompt, attachments: agentInput.attachments }
+                  ? {
+                      prompt: agentInput.initialPrompt?.trim() || undefined,
+                      attachments: agentInput.attachments,
+                    }
                   : request.firstAgentContext,
               },
               id,
@@ -5242,17 +5276,15 @@ export class Session {
         source,
       );
     } catch (error) {
+      const { code, message } = toWireError(error);
       this.emitForSource(
         {
           type: "workspace.create.response",
           payload: {
             requestId,
             workspace: null,
-            error: error instanceof Error ? error.message : String(error),
-            errorCode:
-              error instanceof Error && "code" in error && typeof error.code === "string"
-                ? error.code
-                : undefined,
+            error: message,
+            errorCode: code,
             setupTerminalId: null,
           },
         },
@@ -5292,7 +5324,7 @@ export class Session {
         },
       });
     } catch (error) {
-      const wireError = error instanceof SessionRequestError ? error : toWorktreeWireError(error);
+      const wireError = toWireError(error);
       this.sessionLogger.error({ err: error }, "Failed to create agent");
       this.emit({
         type: "status",
@@ -5377,10 +5409,10 @@ export class Session {
         initialPrompt: trimmedPrompt,
       });
 
-      const firstAgentContext: FirstAgentContext = {
-        ...(trimmedPrompt ? { prompt: trimmedPrompt } : {}),
-        ...(attachments && attachments.length > 0 ? { attachments } : {}),
-      };
+      const firstAgentContext = withInlineImageCount(
+        { prompt: trimmedPrompt || undefined, attachments },
+        images,
+      );
       const workspacePromptTitle = resolveFirstAgentPromptTitle(firstAgentContext);
       const createdWorktree = await this.createAgentLifecycleDispatch.createWorktreeForRequest({
         cwd: config.cwd,
@@ -5439,7 +5471,7 @@ export class Session {
       await this.agentUpdates.forwardLiveAgent(
         this.agentManager.getAgent(snapshot.id) ?? liveSnapshot,
       );
-      if (resolvedIntent.createdDirectoryWorkspace && trimmedPrompt) {
+      if (resolvedIntent.createdDirectoryWorkspace && hasInitialCreationPrompt(msg)) {
         this.workspaceAutoName.scheduleForDirectory(
           {
             workspaceId: resolvedIntent.intent.workspaceId,
@@ -5658,7 +5690,7 @@ export class Session {
         },
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const { code, message } = toWireError(error);
       this.sessionLogger.error({ err: error }, "Failed to import agent");
       this.emit({
         type: "status",
@@ -5666,6 +5698,7 @@ export class Session {
           status: "agent_create_failed",
           requestId,
           error: message,
+          errorCode: code,
         },
       });
       this.emit({
@@ -6214,7 +6247,7 @@ export class Session {
       const searchesWorkspace = Boolean(workspaceCwd);
       const homeRoot = process.env.HOME ?? homedir();
       // readdir on TCC-protected folders under ~/Library blocks forever for a process that cannot
-      // show a consent prompt, and each blocked call holds a libuv threadpool thread.
+      // show a consent prompt, so discovery never starts one.
       const excludedDiscoveryPaths =
         !searchesWorkspace && process.platform === "darwin" ? [join(homeRoot, "Library")] : [];
       const searchRoot = workspaceCwd ? expandTilde(workspaceCwd) : homeRoot;
@@ -6597,22 +6630,187 @@ export class Session {
     pageInfo: FetchAgentsResponsePageInfo;
     searchTruncated?: boolean;
   }> {
-    const filter =
-      request.type === "fetch_agent_history_request" &&
-      request.filter?.includeArchived === undefined
-        ? { ...request.filter, includeArchived: true }
-        : request.filter;
+    const filter = this.resolveFetchAgentsFilter(request);
     const scope = request.type === "fetch_agents_request" ? request.scope : undefined;
     const sort = this.agentsPager.normalizeSort(request.sort);
+    const limit = request.page?.limit ?? 200;
+    const cursorToken = request.page?.cursor;
+    const activePlacementsByWorkspaceId =
+      scope === "active" ? await this.buildActiveProjectPlacementsByWorkspaceId() : null;
 
+    if (request.type === "fetch_agents_request" && !request.sort?.length) {
+      return this.queryFetchAgents({
+        filter,
+        order: request.order,
+        backgroundVisibility,
+        activePlacementsByWorkspaceId,
+        limit,
+        cursorToken,
+      });
+    }
+
+    return this.listSortedFetchAgentsEntries({
+      request,
+      filter,
+      backgroundVisibility,
+      activePlacementsByWorkspaceId,
+      sort,
+      limit,
+      cursorToken,
+    });
+  }
+
+  private resolveFetchAgentsFilter(
+    request: AgentDirectoryRequestMessage,
+  ): AgentUpdatesFilter | undefined {
+    if (
+      request.type === "fetch_agent_history_request" &&
+      request.filter?.includeArchived === undefined
+    ) {
+      return { ...request.filter, includeArchived: true };
+    }
+    return request.filter;
+  }
+
+  private async queryFetchAgents(input: {
+    filter: AgentUpdatesFilter | undefined;
+    order?: "updated_at" | "attention";
+    backgroundVisibility: BackgroundVisibility;
+    activePlacementsByWorkspaceId: Map<string, ProjectPlacementPayload> | null;
+    limit: number;
+    cursorToken: string | undefined;
+  }): Promise<{ entries: FetchAgentsResponseEntry[]; pageInfo: FetchAgentsResponsePageInfo }> {
+    const {
+      filter,
+      order,
+      backgroundVisibility,
+      activePlacementsByWorkspaceId,
+      limit,
+      cursorToken,
+    } = input;
+    try {
+      const result = await this.agentDirectory.queryAgents(
+        {
+          query: filter?.query,
+          order,
+          workspaceId: filter?.workspaceId,
+          cwd: filter?.cwd,
+          statuses: filter?.statuses,
+          labels: filter?.labels,
+          projectKeys: filter?.projectKeys,
+          requiresAttention: filter?.requiresAttention,
+          thinkingOptionId: filter?.thinkingOptionId,
+          includeArchived: filter?.includeArchived,
+          includeBackground: backgroundVisibility,
+          activePlacementsByWorkspaceId,
+          requireProjectPlacement: true,
+          limit,
+          cursor: cursorToken,
+        },
+        (listFilter) => this.listAgentPayloads(listFilter),
+      );
+      const entries = result.entries.filter(
+        (entry): entry is FetchAgentsResponseEntry => entry.project !== null,
+      );
+      return {
+        entries,
+        pageInfo: {
+          nextCursor: result.nextCursor,
+          prevCursor: cursorToken ?? null,
+          hasMore: result.hasMore,
+          totalCount: result.totalCount,
+        },
+      };
+    } catch (error) {
+      if (error instanceof CursorError) {
+        throw new SessionRequestError("invalid_cursor", error.message);
+      }
+      throw error;
+    }
+  }
+
+  private createAgentPlacementLookup(
+    activePlacementsByWorkspaceId: Map<string, ProjectPlacementPayload> | null,
+  ): (workspaceId: string | undefined) => Promise<ProjectPlacementPayload | null> {
+    const placementByWorkspaceId = new Map<string, Promise<ProjectPlacementPayload | null>>();
+    return (workspaceId) => {
+      if (!workspaceId) return Promise.resolve(null);
+      if (activePlacementsByWorkspaceId) {
+        return Promise.resolve(activePlacementsByWorkspaceId.get(workspaceId) ?? null);
+      }
+      const existing = placementByWorkspaceId.get(workspaceId);
+      if (existing) return existing;
+      const placementPromise = this.buildProjectPlacementForWorkspaceId(workspaceId);
+      placementByWorkspaceId.set(workspaceId, placementPromise);
+      return placementPromise;
+    };
+  }
+
+  private async filterSortedAgentCandidates(input: {
+    candidates: AgentSnapshotPayload[];
+    filter: AgentUpdatesFilter | undefined;
+    activePlacementsByWorkspaceId: Map<string, ProjectPlacementPayload> | null;
+    getPlacement: (workspaceId: string | undefined) => Promise<ProjectPlacementPayload | null>;
+  }): Promise<AgentSnapshotPayload[]> {
+    const { candidates, filter, activePlacementsByWorkspaceId, getPlacement } = input;
+    const prefiltered = filter
+      ? candidates.filter((agent) => matchesAgentSnapshotFilters(agent, filter))
+      : candidates;
+
+    const projectKeys =
+      filter?.projectKeys && filter.projectKeys.length > 0
+        ? new Set(filter.projectKeys.filter((item) => item.trim().length > 0))
+        : null;
+    const queryText = filter?.query?.trim() ?? "";
+
+    if (!projectKeys?.size && !queryText) {
+      if (activePlacementsByWorkspaceId) {
+        return prefiltered;
+      }
+      const uniqueWorkspaceIds = [
+        ...new Set(
+          prefiltered.map((agent) => agent.workspaceId).filter((id): id is string => Boolean(id)),
+        ),
+      ];
+      const placements = await Promise.all(uniqueWorkspaceIds.map((id) => getPlacement(id)));
+      const validWorkspaceIds = new Set(
+        uniqueWorkspaceIds.filter((_, index) => placements[index] !== null),
+      );
+      return prefiltered.filter(
+        (agent) => agent.workspaceId !== undefined && validWorkspaceIds.has(agent.workspaceId),
+      );
+    }
+
+    const matched: AgentSnapshotPayload[] = [];
+    for (const agent of prefiltered) {
+      const project = await getPlacement(agent.workspaceId);
+      if (!project) continue;
+      if (projectKeys?.size && !projectKeys.has(project.projectKey)) continue;
+      if (queryText && !agentQueryMatchClass(queryText, agent, project)) continue;
+      matched.push(agent);
+    }
+    return matched;
+  }
+
+  private async loadSortedAgentCandidates(input: {
+    request: AgentDirectoryRequestMessage;
+    filter: AgentUpdatesFilter | undefined;
+    backgroundVisibility: BackgroundVisibility;
+    activePlacementsByWorkspaceId: Map<string, ProjectPlacementPayload> | null;
+    sort: SortSpec<FetchAgentsRequestSort["key"]>[];
+  }): Promise<AgentSnapshotPayload[]> {
+    const { request, filter, backgroundVisibility, activePlacementsByWorkspaceId, sort } = input;
+    const workspaceIdFilter = filter?.workspaceId?.trim();
     let agents = await this.listAgentPayloads({
+      workspaceIds: workspaceIdFilter ? [workspaceIdFilter] : undefined,
       labels: filter?.labels,
       includeArchived: filter?.includeArchived,
       includeBackground: backgroundVisibility,
       includeUnavailablePersisted: request.type === "fetch_agent_history_request",
     });
-    const activePlacementsByWorkspaceId =
-      scope === "active" ? await this.buildActiveProjectPlacementsByWorkspaceId() : null;
+    if (workspaceIdFilter) {
+      agents = agents.filter((agent) => agent.workspaceId === workspaceIdFilter);
+    }
     if (activePlacementsByWorkspaceId) {
       agents = agents.filter(
         (agent) =>
@@ -6621,91 +6819,78 @@ export class Session {
           activePlacementsByWorkspaceId.has(agent.workspaceId),
       );
     }
+    return [...agents].sort((left, right) => this.agentsPager.compare(left, right, sort));
+  }
 
-    const placementByWorkspaceId = new Map<string, Promise<ProjectPlacementPayload | null>>();
-    const getPlacement = (
-      workspaceId: string | undefined,
-    ): Promise<ProjectPlacementPayload | null> => {
-      if (!workspaceId) {
-        return Promise.resolve(null);
-      }
-      if (activePlacementsByWorkspaceId) {
-        return Promise.resolve(activePlacementsByWorkspaceId.get(workspaceId) ?? null);
-      }
-      const existing = placementByWorkspaceId.get(workspaceId);
-      if (existing) {
-        return existing;
-      }
-      const placementPromise = this.buildProjectPlacementForWorkspaceId(workspaceId);
-      placementByWorkspaceId.set(workspaceId, placementPromise);
-      return placementPromise;
-    };
+  private async listSortedFetchAgentsEntries(input: {
+    request: AgentDirectoryRequestMessage;
+    filter: AgentUpdatesFilter | undefined;
+    backgroundVisibility: BackgroundVisibility;
+    activePlacementsByWorkspaceId: Map<string, ProjectPlacementPayload> | null;
+    sort: SortSpec<FetchAgentsRequestSort["key"]>[];
+    limit: number;
+    cursorToken: string | undefined;
+  }): Promise<{ entries: FetchAgentsResponseEntry[]; pageInfo: FetchAgentsResponsePageInfo }> {
+    const {
+      request,
+      filter,
+      backgroundVisibility,
+      activePlacementsByWorkspaceId,
+      sort,
+      limit,
+      cursorToken,
+    } = input;
+    const decodedCursor = cursorToken ? this.decodeAgentCursor(cursorToken, sort) : null;
+    let candidates = await this.loadSortedAgentCandidates({
+      request,
+      filter,
+      backgroundVisibility,
+      activePlacementsByWorkspaceId,
+      sort,
+    });
+    const getPlacement = this.createAgentPlacementLookup(activePlacementsByWorkspaceId);
 
-    const search = agentDirectorySearchQuery(request);
-    let candidates = [...agents];
-    candidates.sort((left, right) => this.agentsPager.compare(left, right, sort));
-    const cursorToken = request.page?.cursor;
-    if (cursorToken) {
-      const cursor = this.decodeAgentCursor(cursorToken, sort);
-      candidates = candidates.filter(
-        (agent) => this.agentsPager.compareWithCursor(agent, cursor, sort) > 0,
-      );
+    let totalCount: number | undefined;
+    if (request.type === "fetch_agents_request") {
+      candidates = await this.filterSortedAgentCandidates({
+        candidates,
+        filter,
+        activePlacementsByWorkspaceId,
+        getPlacement,
+      });
+      totalCount = candidates.length;
     }
 
-    const limit = request.page?.limit ?? 200;
+    if (decodedCursor) {
+      candidates = candidates.filter(
+        (agent) => this.agentsPager.compareWithCursor(agent, decodedCursor, sort) > 0,
+      );
+    }
 
     const matchedEntries = await this.collectFetchAgentsEntries({
       candidates,
       limit,
       getPlacement,
       filter,
-      search,
+      search: agentDirectorySearchQuery(request),
     });
-
     const pagedEntries = matchedEntries.slice(0, limit);
     const hasMore = matchedEntries.length > limit;
-    const nextCursor =
-      hasMore && pagedEntries.length > 0
-        ? this.agentsPager.encode(pagedEntries[pagedEntries.length - 1].agent, sort)
-        : null;
-
     return {
       entries: pagedEntries,
       pageInfo: {
-        nextCursor,
-        prevCursor: request.page?.cursor ?? null,
+        nextCursor:
+          hasMore && pagedEntries.length > 0
+            ? this.agentsPager.encode(pagedEntries[pagedEntries.length - 1].agent, sort)
+            : null,
+        prevCursor: cursorToken ?? null,
         hasMore,
+        ...(totalCount !== undefined ? { totalCount } : {}),
       },
     };
   }
 
-  private readonly agentsPager = new SortablePager<
-    AgentSnapshotPayload,
-    FetchAgentsRequestSort["key"]
-  >({
-    validKeys: FETCH_AGENTS_SORT_KEYS,
-    defaultSort: [{ key: "updated_at", direction: "desc" }],
-    label: "fetch_agents",
-    getId: (agent) => agent.id,
-    getSortValue: (agent, key): number | string => {
-      switch (key) {
-        case "status_priority":
-          return getAgentStatusPriority({
-            status: agent.status,
-            pendingPermissionCount: agent.pendingPermissions?.length ?? 0,
-            requiresAttention: agent.requiresAttention,
-            attentionReason: agent.attentionReason ?? null,
-            backgroundWork: agent.backgroundWork,
-          });
-        case "created_at":
-          return Date.parse(agent.createdAt);
-        case "updated_at":
-          return Date.parse(agent.updatedAt);
-        case "title":
-          return agent.title?.toLocaleLowerCase() ?? "";
-      }
-    },
-  });
+  private readonly agentsPager = createFetchAgentsPager();
 
   private decodeAgentCursor(token: string, sort: SortSpec<FetchAgentsRequestSort["key"]>[]) {
     try {
@@ -6721,107 +6906,31 @@ export class Session {
   private async describeWorkspaceRecord(
     workspace: PersistedWorkspaceRecord,
     projectRecord?: PersistedProjectRecord | null,
+    includeGitData = false,
   ): Promise<WorkspaceDescriptorPayload> {
     const resolvedProjectRecord =
       projectRecord ?? (await this.projectRegistry.get(workspace.projectId));
-
-    let diffStat: { additions: number; deletions: number } | null = null;
     const snapshot = this.workspaceRuntimeStore.get(workspace.cwd);
-    if (snapshot?.git.diffStat) {
-      diffStat = snapshot.git.diffStat;
-    }
+    const project = resolvedProjectRecord
+      ? await this.buildProjectPlacementForWorkspace(workspace, resolvedProjectRecord)
+      : undefined;
 
-    const worktreeSlug =
-      workspace.isPaseoOwnedWorktree && workspace.worktreeRoot
-        ? basename(workspace.worktreeRoot)
-        : undefined;
-
-    return {
-      id: workspace.workspaceId,
-      projectId: workspace.projectId,
-      projectDisplayName: resolvedProjectRecord
-        ? resolveProjectDisplayName(resolvedProjectRecord)
-        : workspace.projectId,
-      projectCustomName: resolvedProjectRecord?.customName ?? null,
-      projectCustomIconRevision: resolvedProjectRecord?.customIconRevision ?? null,
-      projectRootPath: resolvedProjectRecord?.rootPath ?? workspace.cwd,
-      workspaceDirectory: workspace.cwd,
+    return projectWorkspaceDescriptorRecord({
+      workspace,
+      resolvedProjectRecord,
+      snapshot,
+      includeGitData,
       setupStatus: this.workspaceSetupObservation.status(workspace),
-      worktreeSlug,
-      projectKind: (resolvedProjectRecord?.kind ?? "directory") === "git" ? "git" : "non_git",
-      workspaceKind: workspace.kind,
-      name: this.resolveWorkspaceDescriptorName(workspace, { includeGitData: false }),
-      title: workspace.title,
-      pinnedAt: workspace.pinnedAt,
-      ...(workspace.labels && workspace.labels.length > 0 ? { labels: workspace.labels } : {}),
-      metadata: workspace.metadata,
-      background: workspace.background,
-      parentWorkspaceId: workspace.parentWorkspaceId,
-      archivingAt: null,
-      status: "done",
-      statusEnteredAt: null,
-      activityAt: null,
-      createdAt: workspace.createdAt,
-      diffStat,
       scripts: await this.buildWorkspaceScriptPayloadSnapshot(workspace, resolvedProjectRecord),
-      ...(resolvedProjectRecord
-        ? {
-            project: await this.buildProjectPlacementForWorkspace(workspace, resolvedProjectRecord),
-          }
-        : {}),
-    };
+      project,
+    });
   }
 
-  private buildWorkspaceGitRuntimePayload(
-    snapshot: WorkspaceGitRuntimeSnapshot,
-  ): NonNullable<WorkspaceDescriptorPayload["gitRuntime"]> | null {
-    if (!snapshot.git.isGit) {
-      return null;
-    }
-
-    return {
-      currentBranch: snapshot.git.currentBranch,
-      remoteUrl: snapshot.git.remoteUrl,
-      isPaseoOwnedWorktree: snapshot.git.isPaseoOwnedWorktree,
-      isDirty: snapshot.git.isDirty,
-      aheadBehind: snapshot.git.aheadBehind,
-      aheadOfOrigin: snapshot.git.aheadOfOrigin,
-      behindOfOrigin: snapshot.git.behindOfOrigin,
-    };
-  }
-
-  private buildWorkspaceGitHubRuntimePayload(
-    snapshot: WorkspaceGitRuntimeSnapshot,
-  ): NonNullable<WorkspaceDescriptorPayload["githubRuntime"]> {
-    return {
-      featuresEnabled: snapshot.forge.featuresEnabled,
-      pullRequest: snapshot.forge.pullRequest,
-      error: snapshot.forge.error,
-    };
-  }
-
-  private async describeWorkspaceRecordWithGitData(
+  private describeWorkspaceRecordWithGitData(
     workspace: PersistedWorkspaceRecord,
     projectRecord?: PersistedProjectRecord | null,
   ): Promise<WorkspaceDescriptorPayload> {
-    const base = await this.describeWorkspaceRecord(workspace, projectRecord);
-    const snapshot = this.workspaceRuntimeStore.get(workspace.cwd);
-    if (!snapshot) {
-      return base;
-    }
-
-    return {
-      ...base,
-      name: this.resolveWorkspaceDescriptorName(workspace, { includeGitData: true, snapshot }),
-      diffStat: snapshot.git.diffStat ?? null,
-      gitRuntime: this.buildWorkspaceGitRuntimePayload(snapshot) ?? undefined,
-      githubRuntime: this.buildWorkspaceGitHubRuntimePayload(snapshot),
-      // Reuse the forge already resolved on the snapshot (probe-aware; GitHub-only
-      // resolves to "github") so the sidebar/hover-card brand mark matches the
-      // status projection without a second resolve.
-      forge: snapshot.forge.forge,
-      forgeWeb: snapshot.forgeWeb,
-    };
+    return this.describeWorkspaceRecord(workspace, projectRecord, true);
   }
 
   private async describeCreatedWorktreeWorkspace(
@@ -6879,21 +6988,15 @@ export class Session {
     workspace: PersistedWorkspaceRecord,
     options: { includeGitData: boolean; snapshot?: WorkspaceGitRuntimeSnapshot | null },
   ): string {
-    if (workspace.title != null) {
-      return workspace.title;
-    }
-    if (options.includeGitData && workspace.kind !== "directory") {
-      const snapshot =
-        options.snapshot !== undefined
-          ? options.snapshot
-          : this.workspaceRuntimeStore.get(workspace.cwd);
-      if (snapshot) {
-        const checkout = checkoutLiteFromGitSnapshot(workspace.cwd, snapshot.git);
-        const displayName = deriveWorkspaceDisplayName({ cwd: workspace.cwd, checkout });
-        return resolveWorkspaceName({ title: workspace.title, derivedDisplayName: displayName });
-      }
-    }
-    return resolveWorkspaceDisplayName(workspace);
+    const snapshot =
+      options.snapshot !== undefined
+        ? options.snapshot
+        : this.workspaceRuntimeStore.get(workspace.cwd);
+    return resolveWorkspaceDescriptorName({
+      workspace,
+      includeGitData: options.includeGitData,
+      snapshot,
+    });
   }
 
   private async buildWorkspaceDescriptor(input: {
@@ -7221,17 +7324,11 @@ export class Session {
 
   private async createPaseoWorktree(
     input: CreatePaseoWorktreeInput,
-    options?: {
-      resolveDefaultBranch?: (repoRoot: string) => Promise<string>;
-    },
   ): Promise<CreatePaseoWorktreeResult> {
     const result = await createPaseoWorktree(input, {
       lifecycle: this.pluginRuntime,
       worktreeManagers: this.pluginRuntime,
       github: this.github,
-      ...(options?.resolveDefaultBranch
-        ? { resolveDefaultBranch: options.resolveDefaultBranch }
-        : {}),
       workspaceGitService: this.workspaceGitService,
       workspaceProvisioning: this.workspaceProvisioning,
     });
@@ -7817,6 +7914,47 @@ export class Session {
     }
   }
 
+  private async handleFetchWorkspaceRequest(
+    request: Extract<SessionInboundMessage, { type: "fetch_workspace_request" }>,
+  ): Promise<void> {
+    const workspaceId = request.workspaceId.trim();
+    if (!workspaceId) {
+      this.emit({
+        type: "fetch_workspace_response",
+        payload: {
+          requestId: request.requestId,
+          workspace: null,
+          error: "workspaceId is required",
+        },
+      });
+      return;
+    }
+    try {
+      const workspace = await this.workspaceDirectory.getWorkspace(workspaceId);
+      this.emit({
+        type: "fetch_workspace_response",
+        payload: {
+          requestId: request.requestId,
+          workspace,
+          error: null,
+        },
+      });
+    } catch (error) {
+      const code = error instanceof SessionRequestError ? error.code : "fetch_workspace_failed";
+      const message = error instanceof Error ? error.message : "Failed to fetch workspace";
+      this.sessionLogger.error({ err: error }, "Failed to handle fetch_workspace_request");
+      this.emit({
+        type: "rpc_error",
+        payload: {
+          requestId: request.requestId,
+          requestType: request.type,
+          error: message,
+          code,
+        },
+      });
+    }
+  }
+
   private async handleProjectListRequest(
     request: Extract<SessionInboundMessage, { type: "project.list.request" }>,
   ): Promise<void> {
@@ -8119,11 +8257,13 @@ export class Session {
     const all = this.wantsEvent("checkout_status_update")
       ? await this.workspaceDirectory.listObservationTargets()
       : [];
-    const entries = [...this.workspaceUpdatesSubscriptions.values()].flatMap((subscription) =>
-      [...subscription.lastEmittedByWorkspaceId.values()].flatMap((update) =>
-        update.kind === "upsert" ? [update.workspace] : [],
-      ),
-    );
+    const entries = [...this.workspaceUpdatesSubscriptions.values()]
+      .flatMap((subscription) =>
+        [...subscription.lastEmittedByWorkspaceId.values()].flatMap((update) =>
+          update.kind === "upsert" ? [update.workspace] : [],
+        ),
+      )
+      .sort(compareWorkspaceObservationPriority);
     this.workspaceGitObserver.reconcileObservers(
       this.wantsEvent("checkout_status_update") ? [...entries, ...all] : entries,
     );
@@ -8210,6 +8350,16 @@ export class Session {
       const transformed = await this.pluginRuntime.before("workspace.create.before", input);
       creationRequest = { ...transformed, type, requestId };
     }
+    if (creationRequest.firstAgentContext && request.agent?.images?.length) {
+      // Attach derived naming data after the public workspace hook has validated its result.
+      creationRequest = {
+        ...creationRequest,
+        firstAgentContext: withInlineImageCount(
+          creationRequest.firstAgentContext,
+          request.agent.images,
+        ),
+      };
+    }
     return creationRequest.source.kind === "directory"
       ? this.handleWorkspaceCreateLocal(creationRequest, workspaceId)
       : this.handleWorkspaceCreateWorktree(creationRequest, workspaceId);
@@ -8294,26 +8444,22 @@ export class Session {
 
     const sourceCwd = await resolveWorktreeSourceCwd(source, this.projectRegistry);
 
-    const result = await this.createPaseoWorktreeWorkflow(
-      {
-        cwd: sourceCwd,
-        workspaceId,
-        projectId: source.projectId,
-        worktreeSlug: source.worktreeSlug,
-        action: source.action,
-        refName: source.refName,
-        branchName: source.branchName,
-        checkoutSource: source.checkoutSource,
-        githubPrNumber: source.githubPrNumber,
-        firstAgentContext: request.firstAgentContext,
-        title: request.title,
-        metadata: request.metadata,
-        ...(await this.workspaceBackgroundIntent(request.background, request.callerAgentId)),
-      },
-      source.baseBranch
-        ? { resolveDefaultBranch: async () => source.baseBranch as string }
-        : undefined,
-    );
+    const result = await this.createPaseoWorktreeWorkflow({
+      cwd: sourceCwd,
+      workspaceId,
+      projectId: source.projectId,
+      worktreeSlug: source.worktreeSlug,
+      action: source.action,
+      refName: source.refName,
+      baseBranch: source.baseBranch,
+      branchName: source.branchName,
+      checkoutSource: source.checkoutSource,
+      githubPrNumber: source.githubPrNumber,
+      firstAgentContext: request.firstAgentContext,
+      title: request.title,
+      metadata: request.metadata,
+      ...(await this.workspaceBackgroundIntent(request.background, request.callerAgentId)),
+    });
 
     const descriptor = await this.describeCreatedWorktreeWorkspace(result);
     await this.emitCreatedWorkspaceUpdate(
@@ -8886,17 +9032,13 @@ export class Session {
 
   private async createPaseoWorktreeWorkflow(
     input: CreatePaseoWorktreeInput,
-    options?: {
-      resolveDefaultBranch?: (repoRoot: string) => Promise<string>;
-    },
   ): Promise<CreatePaseoWorktreeWorkflowResult> {
     return createWorktreeWorkflow(
       {
         lifecycle: this.commandLifecycle,
         paseoHome: this.paseoHome,
         worktreesRoot: this.worktreesRoot,
-        createPaseoWorktree: (workflowInput, serviceOptions) =>
-          this.createPaseoWorktree(workflowInput, serviceOptions),
+        createPaseoWorktree: (workflowInput) => this.createPaseoWorktree(workflowInput),
         warmWorkspaceGitData: (workspace) => this.warmWorkspaceGitDataForWorkspace(workspace),
         autoNameWorkspaceBranchForFirstAgent: (autoNameInput) =>
           this.workspaceAutoName.scheduleForWorktree(autoNameInput, {
@@ -8922,7 +9064,6 @@ export class Session {
         },
       },
       input,
-      options,
     );
   }
 

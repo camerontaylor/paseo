@@ -24,7 +24,7 @@ import {
   type ProviderSelectorProvider,
 } from "@/provider-selection/provider-selection";
 import { useIsCompactFormFactor } from "@/constants/layout";
-import { isWeb } from "@/constants/platform";
+import { hasSoftwareKeyboard } from "@/keyboard";
 import { readMeasuredWidth } from "@/hooks/use-container-width";
 import {
   toolbarContentSlot,
@@ -32,10 +32,11 @@ import {
   type ToolbarGlyphs,
 } from "@/components/ui/control-geometry";
 import { getAgentControlHintKey, shortModelLabel } from "./utils";
-import { useShortcutKeys } from "@/hooks/use-shortcut-keys";
+import { useShortcutKeys } from "@/keyboard";
 import { useKeyboardToggle } from "@/hooks/use-keyboard-toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ComposerControls, ControlTooltipHint } from "./composer-control";
+import { KeyboardToggleClose } from "@/hooks/use-keyboard-toggle";
 import { useModelPickerShortcut } from "./control-items";
 import { AgentSettingsDrawer } from "./agent-settings-drawer";
 import { AgentModeControl } from "./mode-control";
@@ -177,6 +178,7 @@ export function CompactModelSheet({
 }: CompactModelSheetProps) {
   const { t } = useTranslation();
   const usesBottomSheet = useIsCompactFormFactor();
+  const toggleActionId = useModelPickerShortcut(disabled).action?.id;
   const [isOpen, setIsOpen] = useState(false);
   const availableProviders = useMemo(() => {
     if (canSwitchProvider) return providers;
@@ -189,7 +191,7 @@ export function CompactModelSheet({
     selectedProvider,
     selectedModel,
     isLoading,
-    autoFocusSearch: isWeb && !usesBottomSheet,
+    autoFocusSearch: !hasSoftwareKeyboard && !usesBottomSheet,
     profiles,
     serverId,
   });
@@ -239,6 +241,7 @@ export function CompactModelSheet({
         <AgentSettingsDrawer
           visible={isOpen}
           onClose={close}
+          toggleActionId={toggleActionId}
           contextBridge={contextBridge}
           providers={availableProviders}
           selectedProvider={selectedProvider}
@@ -262,6 +265,7 @@ export function CompactModelSheet({
         <NarrowPaneModelDialog
           visible={isOpen}
           onClose={close}
+          toggleActionId={toggleActionId}
           contextBridge={contextBridge}
           browser={rootBrowser}
           canSwitchProvider={canSwitchProvider}
@@ -290,6 +294,7 @@ export function CompactModelSheet({
 function NarrowPaneModelDialog({
   visible,
   onClose,
+  toggleActionId,
   contextBridge,
   browser,
   canSwitchProvider,
@@ -308,6 +313,8 @@ function NarrowPaneModelDialog({
 }: {
   visible: boolean;
   onClose: () => void;
+  /** The keyboard action that opened the dialog; it closes it too. */
+  toggleActionId: string | undefined;
   contextBridge: ContextBridge | null;
   browser: ReturnType<typeof useModelBrowser>;
   canSwitchProvider: boolean;
@@ -376,6 +383,7 @@ function NarrowPaneModelDialog({
       contextBridge={contextBridge}
       testID="agent-controls-model-sheet"
     >
+      <KeyboardToggleClose actionId={toggleActionId} onClose={onClose} />
       <View
         style={[styles.modelViewport, styles.fixedModelViewport]}
         testID="agent-controls-model-viewport"

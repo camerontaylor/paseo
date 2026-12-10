@@ -25,6 +25,8 @@ export interface TerminateWithTreeKillOptions {
   spareDetachedOnForce?: boolean;
   /** Only set for a process spawned as the leader of its own POSIX process group. */
   ownsProcessGroup?: boolean;
+  /** Signal only the owned POSIX process group, without enumerating descendants. */
+  processGroupOnly?: boolean;
 }
 
 export type TerminateWithTreeKillResult =
@@ -65,6 +67,7 @@ export function createTreeKillTerminator(
     signalTree: dependencies.signalTree ?? signalProcessTree,
   };
 
+  // eslint-disable-next-line complexity
   return async (child, options) => {
     const processGroupId =
       options.ownsProcessGroup && child.pid !== undefined && child.pid > 1 ? child.pid : undefined;
@@ -75,7 +78,7 @@ export function createTreeKillTerminator(
 
     const waitForExit = createExitWaiter(child, processGroupId);
     const gracefulSignal = options.gracefulSignal ?? "SIGTERM";
-    if (launcherExited && processGroupId !== undefined) {
+    if ((launcherExited || options.processGroupOnly) && processGroupId !== undefined) {
       signalGroup(processGroupId, gracefulSignal);
     } else if (gracefulSignal === "SIGKILL") {
       // The caller already decided the tree dies (a stop that timed out), so the detached tail is
@@ -93,7 +96,9 @@ export function createTreeKillTerminator(
     if (options.spareDetachedOnForce) {
       await signalAttachedProcessTree(child, forceSignal, deps);
     } else {
-      await deps.signalTree(child, forceSignal);
+      if (!options.processGroupOnly || processGroupId === undefined) {
+        await deps.signalTree(child, forceSignal);
+      }
       if (processGroupId !== undefined) {
         // The tree walk loses sight of children once their launcher exits.
         signalGroup(processGroupId, forceSignal);
@@ -122,7 +127,9 @@ function signalGroup(groupId: number, signal: NodeJS.Signals | 0): boolean {
     process.kill(-groupId, signal);
     return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    const code = (error as NodeJS.ErrnoException).code;
+    // macOS reports EPERM for a process group whose remaining members are zombies.
+    if (code === "ESRCH" || (process.platform === "darwin" && code === "EPERM")) return false;
     throw error;
   }
 }

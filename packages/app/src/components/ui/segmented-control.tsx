@@ -1,5 +1,11 @@
 import { useCallback, useMemo, type ReactNode } from "react";
-import { Pressable, Text, View, type PressableStateCallbackType } from "react-native";
+import {
+  Pressable,
+  Text,
+  View,
+  type LayoutChangeEvent,
+  type PressableStateCallbackType,
+} from "react-native";
 import type { StyleProp, TextStyle, ViewStyle } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import {
@@ -23,17 +29,19 @@ export interface SegmentedControlOption<T extends string> {
   tooltip?: string;
 }
 
+export type SegmentedControlVariant = "track" | "pills";
+
 interface SegmentedControlProps<T extends string> {
   options: SegmentedControlOption<T>[];
   value: T | null;
   onValueChange: (value: T) => void;
   size?: ControlSize;
+  variant?: SegmentedControlVariant;
   hideLabels?: boolean;
   textWrap?: boolean;
   /** Share the container's width equally between the segments, for a control that heads a surface. */
   fill?: boolean;
-  /** Let the segments run onto more lines when they do not fit on one. */
-  wrap?: boolean;
+  onOptionLayout?: (value: T, event: LayoutChangeEvent) => void;
   style?: StyleProp<ViewStyle>;
   segmentStyle?: StyleProp<ViewStyle>;
   testID?: string;
@@ -59,10 +67,11 @@ export function SegmentedControl<T extends string>({
   value,
   onValueChange,
   size: sizeProp,
+  variant = "track",
   hideLabels = false,
   textWrap = false,
   fill = false,
-  wrap = false,
+  onOptionLayout,
   style,
   segmentStyle,
   testID,
@@ -70,9 +79,18 @@ export function SegmentedControl<T extends string>({
   const containedSize = useContainedControlSize();
   const size = sizeProp ?? containedSize ?? "md";
   const sizeStyles = {
-    sm: { container: styles.containerSm, segment: styles.segmentSm, label: styles.labelSm },
-    md: { container: styles.containerMd, segment: styles.segmentMd, label: styles.labelMd },
+    sm: {
+      container: variant === "pills" ? styles.containerPillsSm : styles.containerSm,
+      segment: styles.segmentSm,
+      label: styles.labelSm,
+    },
+    md: {
+      container: variant === "pills" ? styles.containerPillsMd : styles.containerMd,
+      segment: styles.segmentMd,
+      label: styles.labelMd,
+    },
   }[size];
+  const containerVariantStyle = variant === "pills" ? styles.containerPills : styles.containerTrack;
   const containerSizeStyle = sizeStyles.container;
   const segmentSizeStyle = useMemo(
     () => [sizeStyles.segment, segmentStyle],
@@ -82,8 +100,8 @@ export function SegmentedControl<T extends string>({
   const iconSize = controlIconSize[size];
 
   const containerStyle = useMemo(
-    () => [styles.container, containerSizeStyle, wrap && styles.containerWrap, style],
-    [containerSizeStyle, style, wrap],
+    () => [styles.container, containerVariantStyle, containerSizeStyle, style],
+    [containerSizeStyle, containerVariantStyle, style],
   );
 
   return (
@@ -96,6 +114,7 @@ export function SegmentedControl<T extends string>({
             key={option.value}
             option={option}
             isSelected={isSelected}
+            variant={variant}
             iconSize={iconSize}
             hideLabels={hideLabels}
             textWrap={textWrap}
@@ -104,6 +123,7 @@ export function SegmentedControl<T extends string>({
             labelSizeStyle={labelSizeStyle}
             currentValue={value}
             onValueChange={onValueChange}
+            onOptionLayout={onOptionLayout}
           />
         );
       })}
@@ -114,6 +134,7 @@ export function SegmentedControl<T extends string>({
 function SegmentItem<T extends string>({
   option,
   isSelected,
+  variant,
   iconSize,
   hideLabels,
   textWrap,
@@ -122,9 +143,11 @@ function SegmentItem<T extends string>({
   labelSizeStyle,
   currentValue,
   onValueChange,
+  onOptionLayout,
 }: {
   option: SegmentedControlOption<T>;
   isSelected: boolean;
+  variant: SegmentedControlVariant;
   iconSize: number;
   hideLabels: boolean;
   textWrap: boolean;
@@ -133,6 +156,7 @@ function SegmentItem<T extends string>({
   labelSizeStyle: StyleProp<TextStyle>;
   currentValue: T | null;
   onValueChange: (value: T) => void;
+  onOptionLayout?: (value: T, event: LayoutChangeEvent) => void;
 }) {
   const labelStyle = useMemo(
     () => [
@@ -148,18 +172,25 @@ function SegmentItem<T extends string>({
       onValueChange(option.value);
     }
   }, [option.disabled, option.value, currentValue, onValueChange]);
+  const handleLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      onOptionLayout?.(option.value, event);
+    },
+    [onOptionLayout, option.value],
+  );
+  const selectedStyle = variant === "pills" ? styles.segmentPillSelected : styles.segmentSelected;
   const pressableStyle = useCallback(
     ({ hovered, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [
       styles.segment,
       segmentSizeStyle,
       textWrap && styles.segmentWrap,
       fill && styles.segmentFill,
-      isSelected && styles.segmentSelected,
+      isSelected && selectedStyle,
       Boolean(hovered) && !isSelected && styles.segmentHover,
       pressed && !isSelected && styles.segmentPressed,
       option.disabled && styles.segmentDisabled,
     ],
-    [fill, isSelected, option.disabled, segmentSizeStyle, textWrap],
+    [fill, isSelected, option.disabled, segmentSizeStyle, textWrap, selectedStyle],
   );
   const accessibilityState = useMemo(
     () => ({ selected: isSelected, disabled: option.disabled }),
@@ -173,6 +204,7 @@ function SegmentItem<T extends string>({
       disabled={option.disabled}
       testID={option.testID}
       onPress={handlePress}
+      onLayout={onOptionLayout ? handleLayout : undefined}
       style={pressableStyle}
     >
       {option.icon ? (
@@ -207,11 +239,12 @@ const styles = StyleSheet.create((theme) => {
     container: {
       flexDirection: "row",
       alignItems: "center",
-      backgroundColor: "transparent",
-      gap: theme.spacing[1],
     },
-    containerWrap: {
-      flexWrap: "wrap",
+    containerTrack: {
+      backgroundColor: theme.colors.surface2,
+    },
+    containerPills: {
+      backgroundColor: "transparent",
     },
     containerSm: {
       ...geometry.segmentedContainerSm,
@@ -219,12 +252,20 @@ const styles = StyleSheet.create((theme) => {
     containerMd: {
       ...geometry.segmentedContainerMd,
     },
+    containerPillsSm: {
+      ...geometry.segmentedPillsContainerSm,
+    },
+    containerPillsMd: {
+      ...geometry.segmentedPillsContainerMd,
+    },
     segment: {
       flexDirection: "row",
       alignItems: "center",
       justifyContent: "center",
       flexShrink: 0,
       gap: theme.spacing[1],
+      borderWidth: theme.borderWidth[1],
+      borderColor: "transparent",
     },
     segmentSm: {
       ...geometry.segmentedSegmentSm,
@@ -239,10 +280,19 @@ const styles = StyleSheet.create((theme) => {
       minWidth: 0,
     },
     segmentSelected: {
+      backgroundColor: theme.colors.surfaceSegmentThumb,
+      borderColor: theme.colors.borderSegmentThumb,
+      shadowColor: theme.shadow.sm.shadowColor,
+      shadowOffset: { width: 0, height: 1 },
+      shadowRadius: 2,
+      shadowOpacity: 1,
+      elevation: 1,
+    },
+    segmentPillSelected: {
       backgroundColor: theme.colors.surface3,
     },
     segmentHover: {
-      backgroundColor: theme.colors.surface2,
+      backgroundColor: theme.colors.interactionHighlight,
     },
     segmentPressed: {
       backgroundColor: theme.colors.surface3,

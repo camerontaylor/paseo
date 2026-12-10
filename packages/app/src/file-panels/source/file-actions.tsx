@@ -2,7 +2,7 @@ import { useWorkspace } from "@getpaseo/plugin/client";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as Clipboard from "expo-clipboard";
-import { Copy } from "lucide-react-native";
+import Copy from "lucide-react-native/icons/copy";
 import { withUnistyles } from "react-native-unistyles";
 import { FileActionsContextMenuContent } from "@/components/file-actions-menu";
 import { DropdownMenu } from "@/components/ui/dropdown-menu";

@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowRight } from "lucide-react-native";
+import ArrowRight from "lucide-react-native/icons/arrow-right";
 import type { AgentDeepLinkTarget } from "@getpaseo/protocol/agent-deep-link";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/contexts/toast-context";

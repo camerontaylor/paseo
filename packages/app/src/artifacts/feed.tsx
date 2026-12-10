@@ -1,6 +1,9 @@
 import type { AgentArtifact } from "@getpaseo/protocol/agent-types";
 import { Image as ExpoImage } from "expo-image";
-import { FileCode2, FileDiff, FileText, Image as ImageIcon } from "lucide-react-native";
+import FileCode2 from "lucide-react-native/icons/file-code-corner";
+import FileDiff from "lucide-react-native/icons/file-diff";
+import FileText from "lucide-react-native/icons/file-text";
+import ImageIcon from "lucide-react-native/icons/image";
 import { useCallback, useMemo, type ComponentType } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
 import { useTranslation } from "react-i18next";

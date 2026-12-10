@@ -10,6 +10,38 @@ Remove side conversations from the fork. Layout restore drops saved side
 conversation tabs, and the daemon returns a correlated error for older clients
 that still request a side conversation.
 
+## 0.20.3 base decision — 2026-12-10
+
+Merge upstream `v0.20.3` (`8fab1484`) into committed custom `1e7c6e84`, through
+the gated v0.19.1 sync branch (`fm/paseo-merge-0191`, `e7dca856`). Merge base
+`aabb11736`.
+
+**Adopt upstream's keyboard shortcut engine and retire the fork's.** The fork's
+`keyboard/actions.ts`, `keyboard-shortcuts.ts`, `route-shortcut.ts` and the
+lucide test stub are gone. The fork's navigation history is re-expressed as
+`paseo/navigation.back` and `paseo/navigation.forward` core actions, with
+desktop `Cmd+[` / `Cmd+]` bound to them and web keeping `Alt+[` / `Alt+]`
+workspace navigation.
+
+**Reworked instead of carried:**
+
+- ACP vendor turns and the plugin session detach path follow upstream close
+  semantics: a failed close keeps the session routable for retry, and a
+  detached session drops its runtime routing without closing the provider.
+- `paseo.baseBranch` now feeds upstream's refs-snapshot resolver in
+  `worktree-base-ref.ts`. A plain checkout still stores the exact ref in git
+  config, and the resolver treats it as the default base.
+- Usage provider accounts (the `providerId` discovery shape) moved into
+  upstream's `discoverSource`, so the fork schema applies to host, agent and
+  report discovery after upstream's refactor.
+
+**Dropped carries:**
+
+- `clearBinding` no longer closes children in parallel. Upstream's sequential
+  loop keeps unclosed children in the map so a retry can finish them.
+- `CLAUDE.md` no longer links `docs/queue-mirroring.md`; the doc was retired
+  with the fork queue in 0.19.1.
+
 ## 0.19.1 base decision — 2026-12-05
 
 Merge upstream `v0.19.1` (`a9a803be5`) into committed custom `4b2f0d4cd`; merge

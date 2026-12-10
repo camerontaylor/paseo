@@ -3,7 +3,7 @@ title: Plugin hooks
 description: Register hooks to change requests or observe agent and workspace operations.
 nav: Hooks
 order: 49
-category: Plugins
+category: Reference
 ---
 
 # Plugin hooks
@@ -612,6 +612,11 @@ the session continues as if the plugin stopped.
   plugin instance answers the calls.
 - If the env, instructions, MCP servers, tool definitions, or the plugin that provides a tool
   differ from what the session launched with, the session reopens before its next idle prompt. A running turn continues without interruption.
+  Provider subagents, background shells, and monitors that outlive the turn also finish first: the
+  session reopens at the first idle prompt after they end. An agent that keeps a background process
+  running, such as a dev server, stays on its old launch until that process ends or you apply the
+  change immediately. If the provider cannot confirm that its runtime is safe to stop, the session
+  stays open for the prompt.
   A callback whose result depends on `reason` always differs from a `create` open. Reverting the
   change before that prompt cancels the reopen.
 - If nothing differs, the session keeps running with its background work and subagents. A plugin
@@ -707,6 +712,8 @@ add limits or delays in your plugin when needed. Attachments and tool effects ar
 ## agent.permission.before
 
 A permission or question becomes pending. Receives `{ agent, request }`; `request` is an `AgentPermissionRequest`. Send the answer through the SDK.
+
+While a plugin registers this hook, parents of the agent are told about the request only after a short grace period (about 20 seconds). A plugin that answers within that time avoids a stale notice to the parent.
 
 ### Answer a permission request
 

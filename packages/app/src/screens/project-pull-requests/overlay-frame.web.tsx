@@ -1,6 +1,7 @@
 import { useCallback, useMemo, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { View } from "react-native";
+import { ActionScope } from "@/actions";
 import { StyleSheet } from "react-native-unistyles";
 import { getOverlayRoot, OverlayLayerProvider, useGlobalOverlayLayer } from "@/lib/overlay-root";
 import { useOverlayRegistration, type KeyboardInputEvent } from "@/keyboard";
@@ -17,19 +18,24 @@ export function OverlayFrame({ children, onClose }: { children: ReactNode; onClo
     },
     [onClose],
   );
-  const scopeRef = useOverlayRegistration({ active: true, layer, keys: ["Escape"], onKeyDown });
+  const overlayHandle = useOverlayRegistration({
+    active: true,
+    layer,
+    keys: ["Escape"],
+    onKeyDown,
+  });
   const frameStyle = useMemo(() => [styles.frame, { zIndex: layer }], [layer]);
   return createPortal(
     <OverlayLayerProvider layer={layer}>
       <View
-        ref={scopeRef}
+        ref={overlayHandle.ref}
         role="dialog"
         aria-modal
         tabIndex={-1}
         style={frameStyle}
         testID="project-pr-overlay"
       >
-        {children}
+        <ActionScope activation={overlayHandle.actionScope}>{children}</ActionScope>
       </View>
     </OverlayLayerProvider>,
     getOverlayRoot(),

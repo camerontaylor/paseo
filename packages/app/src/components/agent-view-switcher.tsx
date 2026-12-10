@@ -1,5 +1,6 @@
 import { useMemo } from "react";
-import { ListFilter, MessageSquare } from "lucide-react-native";
+import ListFilter from "lucide-react-native/icons/list-filter";
+import MessageSquare from "lucide-react-native/icons/message-square";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
 import { SegmentedControl } from "@/components/ui/segmented-control";

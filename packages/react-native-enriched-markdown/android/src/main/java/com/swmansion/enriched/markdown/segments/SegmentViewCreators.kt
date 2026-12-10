@@ -157,7 +157,7 @@ object SegmentViewCreators {
   private val cachedMathContainerClass: Class<*>? by lazy {
     try {
       Class.forName("com.swmansion.enriched.markdown.segments.MathContainerView")
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
       null
     }
   }
@@ -192,7 +192,7 @@ object SegmentViewCreators {
       }
       resolvedClass.getMethod("applyLatex", String::class.java).invoke(view, segment.latex)
       view
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
       Log.e(TAG, "Failed to create math view", e)
       View(config.context)
     }
