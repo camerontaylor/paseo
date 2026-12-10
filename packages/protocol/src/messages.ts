@@ -83,6 +83,7 @@ export {
   type NotificationPreferencesInput,
 } from "./notification-preferences.js";
 import { z } from "zod";
+import { CompanionEntrySchema } from "./companion-stream.js";
 import { defineSyncCollectionSchemas } from "./sync/schemas.js";
 import { TerminalActivitySchema } from "./terminal-activity.js";
 import { CLIENT_CAPS } from "./client-capabilities.js";
@@ -323,6 +324,7 @@ export const MutableDaemonConfigSchema = z
     metadataGeneration: MutableMetadataGenerationConfigSchema.default({ providers: [] }),
     autoArchiveAfterMerge: z.boolean().default(false),
     enableTerminalAgentHooks: z.boolean().default(false),
+    appendSystemPromptExcludedProviders: z.array(z.string().min(1)).optional(),
     // COMPAT(idleRuntimeCleanupSetting): added in v0.13.0, keep optional while old daemons are supported.
     // Persisted host-wide value, applied live by the daemon.
     idleRuntimeCleanup: z.boolean().optional(),
@@ -354,10 +356,19 @@ export const MutableDaemonConfigPatchSchema = z
     providers: z
       .record(z.string(), MutableDaemonProviderConfigSchema.partial().passthrough())
       .optional(),
+    // COMPAT(providerConfigReplace): added in v0.2.X, remove after 2027-02-02 when old daemons are unsupported.
+    replaceProviders: z
+      .record(z.string(), MutableDaemonProviderConfigSchema.partial().passthrough())
+      .optional(),
     removeProviders: z.array(z.string().min(1)).optional(),
+    // Maps an old provider id to the new one it was renamed to. The new definition still
+    // arrives in `replaceProviders` and the old id still arrives in `removeProviders`; this
+    // only tells the daemon the two are the same account so persisted agents can be migrated.
+    renameProviders: z.record(z.string().min(1), z.string().min(1)).optional(),
     metadataGeneration: MutableMetadataGenerationConfigPatchSchema.optional(),
     autoArchiveAfterMerge: z.boolean().optional(),
     enableTerminalAgentHooks: z.boolean().optional(),
+    appendSystemPromptExcludedProviders: z.array(z.string().min(1)).optional(),
     idleRuntimeCleanup: z.boolean().optional(),
     resumeOnStartup: z.boolean().optional(),
     resumePrompt: z.string().optional(),
@@ -510,6 +521,8 @@ export const ProviderSnapshotEntrySchema = z.object({
   status: ProviderStatusSchema,
   enabled: z.boolean().optional().default(true),
   source: z.enum(["builtin", "custom"]).optional(),
+  /** Builtin provider this entry extends, when it is a custom provider account. */
+  baseProviderId: z.string().optional(),
   error: z.string().optional(),
   models: z.array(AgentModelDefinitionSchema).optional(),
   modes: z.array(AgentModeSchema).optional(),
@@ -1030,6 +1043,18 @@ const AgentActiveTurnPayloadSchema = z.object({
   startedAt: z.string().nullable(),
 });
 
+export const AgentArtifactSchema = z.object({
+  path: z.string(),
+  name: z.string(),
+  kind: z.enum(["html", "markdown", "image", "svg", "pdf", "diff"]),
+  mimeType: z.string(),
+  size: z.number().int().nonnegative(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export type AgentArtifactPayload = z.infer<typeof AgentArtifactSchema>;
+
 export const AgentBackgroundWorkSummarySchema = z.object({
   count: z.number().int().nonnegative(),
   /** Defaults to the total count when omitted. */
@@ -1081,6 +1106,8 @@ export const AgentSnapshotPayloadSchema = z.object({
   // Background agent: hidden from default discovery, tabs, tracks and notifications.
   // Fixed at creation. Effective background also includes the workspace's flag.
   background: z.boolean().optional(),
+  artifacts: z.array(AgentArtifactSchema).optional(),
+  companionEntries: z.array(CompanionEntrySchema).optional(),
 });
 
 export type AgentSnapshotPayload = z.infer<typeof AgentSnapshotPayloadSchema>;
@@ -1132,6 +1159,10 @@ export type RecentProviderSessionDescriptorPayload = z.infer<
 
 export const VoiceAudioChunkMessageSchema = z.object({
   type: z.literal("voice_audio_chunk"),
+  /** Voice attachment identity. Absent in legacy clients without attachments. */
+  attachmentId: z.string().optional(),
+  /** Transport generation handed out by the host for this attachment. */
+  generation: z.string().optional(),
   audio: z.string(), // base64 encoded
   format: z.string(),
   isLast: z.boolean(),
@@ -1139,11 +1170,45 @@ export const VoiceAudioChunkMessageSchema = z.object({
 
 export const AbortRequestMessageSchema = z.object({
   type: z.literal("abort_request"),
+  attachmentId: z.string().optional(),
+  generation: z.string().optional(),
 });
 
 export const AudioPlayedMessageSchema = z.object({
   type: z.literal("audio_played"),
+  attachmentId: z.string().optional(),
+  generation: z.string().optional(),
   id: z.string(),
+  /** Set when the client failed to play the clip; the speech caller sees the failure. */
+  error: z.string().optional(),
+});
+
+export const VoiceInputReceiptsReadRequestSchema = z.object({
+  type: z.literal("voice.input.receipts.read.request"),
+  requestId: z.string(),
+  agentId: z.string(),
+  attachmentId: z.string(),
+  generation: z.string(),
+  after: z.string().optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+});
+
+export const VoiceInputReceiptsReadResponseSchema = z.object({
+  type: z.literal("voice.input.receipts.read.response"),
+  payload: z.object({
+    requestId: z.string(),
+    agentId: z.string(),
+    attachmentId: z.string(),
+    items: z.array(
+      z.object({
+        messageId: z.string(),
+        state: z.enum(["queued", "submitted", "removed", "unknown"]),
+        createdAt: z.string(),
+      }),
+    ),
+    nextCursor: z.string().nullable(),
+    error: z.string().nullable(),
+  }),
 });
 
 const AgentDirectoryFilterSchema = z.object({
@@ -1186,6 +1251,53 @@ export const UpdateAgentRequestMessageSchema = z.object({
   name: z.string().optional(),
   labels: z.record(z.string(), z.string()).optional(),
   requestId: z.string(),
+});
+
+// COMPAT(companionStreamPortV1): added in v0.11.0-beta.3-fork, remove after 2027-04-01.
+// Ported from the source fork's flat `update_companion_entry_request`; renamed to the
+// dotted namespace so the two contracts stay distinct on the wire.
+export const AgentCompanionUpdateEntryRequestMessageSchema = z.object({
+  type: z.literal("agent.companion.update_entry.request"),
+  agentId: z.string(),
+  entryId: z.string().optional(),
+  action: z.enum(["update_status", "add_pin", "remove_pin", "add_q_and_a"]),
+  status: z.enum(["open", "reviewed", "done"]).optional(),
+  text: z.string().optional(),
+  answerText: z.string().optional(),
+  sourceId: z.string().optional(),
+  requestId: z.string(),
+});
+
+export const AgentCompanionUpdateEntryResponseMessageSchema = z.object({
+  type: z.literal("agent.companion.update_entry.response"),
+  payload: z.object({
+    requestId: z.string(),
+    agentId: z.string(),
+    accepted: z.boolean(),
+    error: z.string().nullable(),
+  }),
+});
+
+export const AgentArtifactsScanRequestMessageSchema = z.object({
+  type: z.literal("agent.artifacts.scan.request"),
+  agentId: z.string(),
+  requestId: z.string(),
+  /** Overrides the daemon's default retention ceiling for this scan. */
+  limit: z.number().int().positive().optional(),
+});
+
+export const AgentArtifactsScanResponseMessageSchema = z.object({
+  type: z.literal("agent.artifacts.scan.response"),
+  payload: z.object({
+    requestId: z.string(),
+    agentId: z.string(),
+    accepted: z.boolean(),
+    error: z.string().nullable(),
+    /** Files newly recorded or refreshed by this scan. */
+    addedOrUpdated: z.number().int().nonnegative(),
+    /** Size of the agent's artifact list after the scan. */
+    total: z.number().int().nonnegative(),
+  }),
 });
 
 // The daemon accepts only image bytes chosen or acquired by the client. It must
@@ -1322,6 +1434,10 @@ export const WorkspaceArchiveUndoRequestSchema = z.object({
 
 export const SetVoiceModeMessageSchema = z.object({
   type: z.literal("set_voice_mode"),
+  /** Voice attachment identity; the host binds its generation to it. */
+  attachmentId: z.string().optional(),
+  /** Supplied when an existing attachment reclaims itself after a reconnect. */
+  generation: z.string().optional(),
   enabled: z.boolean(),
   agentId: z.string().optional(),
   requestId: z.string().optional(),
@@ -1387,19 +1503,21 @@ export const ExternalResourceAttachmentMetadataSchema = z.object({
   url: z.string(),
 });
 
-export const TextAttachmentSchema = z
-  .object({
-    type: z.literal("text"),
-    mimeType: z.literal("text/plain"),
-    contextKind: z.string().optional(),
-    title: z.string().nullable().optional(),
-    text: z.string(),
-    externalResource: ExternalResourceAttachmentMetadataSchema.optional(),
-  })
-  .transform(({ contextKind, ...attachment }) => ({
+export const TextAttachmentWireSchema = z.object({
+  type: z.literal("text"),
+  mimeType: z.literal("text/plain"),
+  contextKind: z.string().optional(),
+  title: z.string().nullable().optional(),
+  text: z.string(),
+  externalResource: ExternalResourceAttachmentMetadataSchema.optional(),
+});
+
+export const TextAttachmentSchema = TextAttachmentWireSchema.transform(
+  ({ contextKind, ...attachment }) => ({
     ...attachment,
     ...(contextKind === "chat_history" ? { contextKind } : {}),
-  }));
+  }),
+);
 
 export const ReviewAttachmentContextLineSchema = z.object({
   oldLineNumber: z.number().int().positive().nullable(),
@@ -1445,6 +1563,21 @@ export const AgentAttachmentSchema = z.discriminatedUnion("type", [
   GitHubPrAttachmentSchema,
   GitHubIssueAttachmentSchema,
   TextAttachmentSchema,
+  ReviewAttachmentSchema,
+  UploadedFileAttachmentSchema,
+]);
+
+/**
+ * Same shape as AgentAttachmentSchema without the text-attachment transform, so
+ * attachments can appear in outbound messages. Message schemas stay pure — see
+ * docs/protocol-validation.md.
+ */
+export const AgentAttachmentWireSchema = z.discriminatedUnion("type", [
+  ForgeChangeRequestAttachmentSchema,
+  ForgeIssueAttachmentSchema,
+  GitHubPrAttachmentSchema,
+  GitHubIssueAttachmentSchema,
+  TextAttachmentWireSchema,
   ReviewAttachmentSchema,
   UploadedFileAttachmentSchema,
 ]);
@@ -1673,6 +1806,8 @@ export const SendAgentMessageRequestSchema = z.object({
   /** Accepts full ID, unique prefix, or exact full title (server resolves). */
   agentId: z.string(),
   text: z.string(),
+  /** Explicit skill selection: a name selects, `null` clears, omission leaves it unchanged. */
+  skill: z.string().nullable().optional(),
   /** Opaque sender identity for agent-originated prompts. */
   sourceAgentId: z.string().min(1).optional(),
   sourceAgentServerId: z.string().min(1).optional(),
@@ -2183,6 +2318,7 @@ export const ProviderUsageListRequestMessageSchema = z.object({
 
 export const UsageListReportsRequestMessageSchema = z.object({
   type: z.literal("usage.list_reports.request"),
+  streaming: z.boolean().optional(),
   agentId: z.string().optional(),
   requestId: z.string(),
   reportIds: z.array(z.string()).optional(),
@@ -2379,6 +2515,27 @@ export const ProviderSubagentTimelineRequestMessageSchema = z.object({
 // "current" means the daemon has this agent loaded, the epoch matches, and the cursor is at the head.
 // Anything else is "behind", including an agent the daemon has not loaded.
 export const TimelineFreshnessSchema = z.enum(["current", "behind"]);
+// COMPAT(sideConversations): retain the retired fork RPCs and events for wire parsing.
+export const SideConversationAskRequestMessageSchema = z.object({
+  type: z.literal("agent.side_conversation.ask.request"),
+  parentAgentId: z.string(),
+  threadId: z.string(),
+  question: z.string().min(1),
+  requestId: z.string(),
+});
+
+export const SideConversationTimelineGetRequestMessageSchema = z.object({
+  type: z.literal("agent.side_conversation.timeline.get.request"),
+  parentAgentId: z.string(),
+  threadId: z.string(),
+  requestId: z.string(),
+});
+
+export const SideConversationListRequestMessageSchema = z.object({
+  type: z.literal("agent.side_conversation.list.request"),
+  parentAgentId: z.string(),
+  requestId: z.string(),
+});
 
 export const SetAgentTimelineSubscriptionRequestMessageSchema = z.object({
   type: z.literal("agent.timeline.set_subscription.request"),
@@ -2501,6 +2658,18 @@ export const AgentDetachRequestMessageSchema = z.object({
 
 export const AgentDetachResponseMessageSchema = z.object({
   type: z.literal("agent.detach.response"),
+  payload: AgentActionResponsePayloadSchema,
+});
+
+/** Leave the provider's shared session without closing it or cancelling its work. */
+export const AgentProviderDetachRequestMessageSchema = z.object({
+  type: z.literal("agent.provider.detach.request"),
+  agentId: z.string(),
+  requestId: z.string(),
+});
+
+export const AgentProviderDetachResponseMessageSchema = z.object({
+  type: z.literal("agent.provider.detach.response"),
   payload: AgentActionResponsePayloadSchema,
 });
 
@@ -2697,6 +2866,9 @@ export const SetVoiceModeResponseMessageSchema = z.object({
     reasonCode: z.string().optional(),
     retryable: z.boolean().optional(),
     missingModelIds: z.array(z.string()).optional(),
+    /** Echoed attachment identity plus the host's fresh transport generation. */
+    attachmentId: z.string().optional(),
+    generation: z.string().optional(),
   }),
 });
 
@@ -2991,6 +3163,18 @@ export const CheckoutRenameBranchRequestSchema = z.object({
   requestId: z.string(),
 });
 
+/**
+ * Change the branch a checkout is compared with. Paseo-owned worktrees persist it in
+ * worktree.json; plain checkouts persist it in the repository's git config, where every
+ * comparison against that repository reads it.
+ */
+export const CheckoutBaseRefSetRequestSchema = z.object({
+  type: z.literal("checkout.base_ref.set.request"),
+  cwd: z.string(),
+  baseRef: z.string(),
+  requestId: z.string(),
+});
+
 export const StashSaveRequestSchema = z.object({
   type: z.literal("stash_save_request"),
   cwd: z.string(),
@@ -3025,6 +3209,16 @@ export const BranchSuggestionsRequestSchema = z.object({
 });
 
 export const GitHubSearchItemSchema = z.object({
+  checks: z
+    .array(
+      z.object({
+        name: z.string(),
+        status: z.string(),
+        url: z.string().nullable(),
+        workflow: z.string().optional(),
+      }),
+    )
+    .optional(),
   kind: z.enum(["issue", "pr"]),
   forge: z.string().optional(),
   number: z.number(),
@@ -3809,6 +4003,8 @@ export const SessionEventSubscriptionSchema = z.enum([
   "workspace_setup_progress",
   "agent.provider_subagents.update",
   "agent.background_work.update",
+  "agent.side_conversation.update",
+  "agent.side_conversation.removed",
   "terminal_attention_required",
   "plugin.notification",
   "status.server_info",
@@ -3895,6 +4091,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ArchiveAgentRequestMessageSchema,
   CloseItemsRequestMessageSchema,
   UpdateAgentRequestMessageSchema,
+  AgentCompanionUpdateEntryRequestMessageSchema,
+  AgentArtifactsScanRequestMessageSchema,
   ProjectRenameRequestSchema,
   ProjectIconSetRequestSchema,
   ProjectRemoveRequestSchema,
@@ -3912,6 +4110,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceRecoveryRestoreRequestSchema,
   WorkspaceArchiveUndoRequestSchema,
   SetVoiceModeMessageSchema,
+  VoiceInputReceiptsReadRequestSchema,
   SendAgentMessageRequestSchema,
   AgentProviderSwitchRequestSchema,
   WaitForFinishRequestSchema,
@@ -3989,6 +4188,9 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   AgentQueueWithdrawRequestMessageSchema,
   AgentQueuePromoteRequestMessageSchema,
   ProviderSubagentTimelineRequestMessageSchema,
+  SideConversationAskRequestMessageSchema,
+  SideConversationTimelineGetRequestMessageSchema,
+  SideConversationListRequestMessageSchema,
   SetAgentTimelineSubscriptionRequestMessageSchema,
   AgentForkContextRequestMessageSchema,
   SetAgentModeRequestMessageSchema,
@@ -3997,6 +4199,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   SetAgentFeatureRequestMessageSchema,
   AgentConfigApplyRequestMessageSchema,
   AgentDetachRequestMessageSchema,
+  AgentProviderDetachRequestMessageSchema,
   AgentRewindRequestMessageSchema,
   AgentPermissionResponseMessageSchema,
   DiffSubscribeRequestSchema,
@@ -4025,6 +4228,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   PullRequestTimelineRequestSchema,
   CheckoutSwitchBranchRequestSchema,
   CheckoutRenameBranchRequestSchema,
+  CheckoutBaseRefSetRequestSchema,
   StashSaveRequestSchema,
   StashPopRequestSchema,
   StashListRequestSchema,
@@ -4145,6 +4349,8 @@ export const AudioOutputMessageSchema = z.object({
     audio: z.string(), // base64 encoded
     format: z.string(),
     id: z.string(),
+    attachmentId: z.string().optional(),
+    generation: z.string().optional(),
     isVoiceMode: z.boolean(), // Mode when audio was generated (for drift protection)
     groupId: z.string().optional(), // Logical utterance id
     chunkIndex: z.number().int().nonnegative().optional(),
@@ -4159,6 +4365,11 @@ export const TranscriptionResultMessageSchema = z.object({
     language: z.string().optional(),
     duration: z.number().optional(),
     requestId: z.string(), // Echoed back from request for tracking
+    attachmentId: z.string().optional(),
+    generation: z.string().optional(),
+    /** Queue item id of the admitted utterance; present only when it was queued. */
+    messageId: z.string().optional(),
+    queued: z.boolean().optional(),
     avgLogprob: z.number().optional(),
     isLowConfidence: z.boolean().optional(),
     byteLength: z.number().optional(),
@@ -4171,6 +4382,13 @@ export const VoiceInputStateMessageSchema = z.object({
   type: z.literal("voice_input_state"),
   payload: z.object({
     isSpeaking: z.boolean(),
+    /** Input problem text, e.g. a transcript that could not be queued. */
+    error: z.string().optional(),
+    attachmentId: z.string().optional(),
+    generation: z.string().optional(),
+    // "nothing_recognized" | "timed_out" | "failed". A string so later hosts can add
+    // values that older clients ignore instead of rejecting the message.
+    recognitionIssue: z.string().optional(),
   }),
 });
 
@@ -4308,6 +4526,7 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(usageSetting): added in v0.14, remove after 2027-05-01.
         usageSetting: z.boolean().optional(),
         usageSources: z.boolean().optional(),
+        usageReportsStreaming: z.boolean().optional(),
         // COMPAT(daemonToolsConfig): added in v0.18.2, remove gate after 2027-06-01.
         daemonToolsConfig: z.boolean().optional(),
         // COMPAT(providerInstallation): added in v0.17.0, remove gate after 2027-05-13.
@@ -4330,6 +4549,10 @@ export const ServerInfoStatusPayloadSchema = z
         workspaceSetupRun: z.boolean().optional(),
         // COMPAT(workspaceTerminals): added in v0.8.0, remove gate after 2027-09-05.
         workspaceTerminals: z.boolean().optional(),
+        // COMPAT(packageJsonScripts): added in fork v0.10.1, remove gate after 2027-04-01.
+        packageJsonScripts: z.boolean().optional(),
+        // COMPAT(checkoutBaseRefSet): added in fork v0.10.1, remove after 2027-09-30 when the supported daemon floor advertises it.
+        checkoutBaseRefSet: z.boolean().optional(),
         // COMPAT(checkoutForgeSetAutoMerge): added in v0.2.0-beta.1. Remove the
         // feature gate and checkoutGithubSetAutoMerge fallback after 2027-01-17
         // once the supported daemon floor is >= v0.2.0.
@@ -4350,6 +4573,8 @@ export const ServerInfoStatusPayloadSchema = z
         // and github_search fallback after 2027-01-17 once the supported daemon
         // floor is >= v0.2.0.
         forgeSearch: z.boolean().optional(),
+        // COMPAT(forgeSearchChecks): added in v0.10.1-fork, remove after 2027-09-30.
+        forgeSearchChecks: z.boolean().optional(),
         // COMPAT(daemonStatusRpc): added in v0.1.76, remove gate after 2026-11-18.
         daemonStatusRpc: z.boolean().optional(),
         tailscale: z.boolean().optional(),
@@ -4433,6 +4658,10 @@ export const ServerInfoStatusPayloadSchema = z
         agentTimelinePromptIndex: z.boolean().optional(),
         // COMPAT(agentHistorySearch): added in v0.3.0, remove gate after 2027-02-07.
         agentHistorySearch: z.boolean().optional(),
+        // COMPAT(durableVoiceInputV1): fork addition (TM-04). Gates voice
+        // attachment admission into the durable agent queue; an old daemon
+        // never answers voice.input.receipts.read requests.
+        durableVoiceInputV1: z.boolean().optional(),
         // COMPAT(checkoutRefresh): added in v0.1.86, remove gate after 2026-11-29.
         checkoutRefresh: z.boolean().optional(),
         // COMPAT(workspaceMultiplicity): added in v0.1.97, drop the gate when floor >= v0.1.97
@@ -4451,6 +4680,11 @@ export const ServerInfoStatusPayloadSchema = z
         workspaceFileEditing: z.boolean().optional(),
         // COMPAT(fileByteWrites): added in v0.13.0, remove gate after 2027-04-20.
         fileByteWrites: z.boolean().optional(),
+        // COMPAT(companionStreamPortV1): added in v0.11.0-beta.3-fork, remove after 2027-04-01.
+        // Deliberately not the source fork's `companionStream`/`artifactFeed` flags: a client
+        // that saw those names would expect the source's flat companion RPC, which this
+        // daemon does not accept.
+        companionStreamPortV1: z.boolean().optional(),
         // COMPAT(providerUsageList): added in v0.1.98, drop the gate when daemon floor >= v0.1.98.
         providerUsageList: z.boolean().optional(),
         // COMPAT(agentDetach): added in v0.1.98, remove gate after 2026-12-19 once daemon floor >= v0.1.98.
@@ -4478,6 +4712,9 @@ export const ServerInfoStatusPayloadSchema = z
         wholeTurnTimeline: z.boolean().optional(),
         // COMPAT(providerSubagentNesting): added in v0.7, remove gate after 2027-03-04.
         providerSubagentNesting: z.boolean().optional(),
+        // COMPAT(sideConversations): read capability flags from older fork daemons.
+        sideConversations: z.boolean().optional(),
+        sideConversationEvents: z.boolean().optional(),
         // COMPAT(workspacePinning): added in v0.1.107, remove gate after 2027-01-12.
         workspacePinning: z.boolean().optional(),
         // COMPAT(workspaceMarkUnread): added in v0.5.0, remove after 2027-08-20.
@@ -4507,6 +4744,11 @@ export const ServerInfoStatusPayloadSchema = z
         hopliteProvider: z.boolean().optional(),
         // COMPAT(fxProvider): added after v0.15.3, remove after 2027-05-09 once host floor includes the bundled adapter.
         fxProvider: z.boolean().optional(),
+        // COMPAT(providerConfigReplace): added in v0.2.X, remove after 2027-02-02 when old daemons are unsupported.
+        providerConfigReplace: z.boolean().optional(),
+        // COMPAT(providerConfigRename): added in v0.2.X, remove after 2027-02-02 when old daemons are unsupported.
+        // Daemon migrates persisted agents when a provider account is renamed.
+        providerConfigRename: z.boolean().optional(),
         // COMPAT(gooseProvider): added in v0.17.0, remove after 2027-05-20 once host floor includes the bundled adapter.
         gooseProvider: z.boolean().optional(),
         // COMPAT(hermesProvider): added in v0.17.4, remove after 2027-05-23 once host floor includes the bundled adapter.
@@ -4773,6 +5015,7 @@ export const WorkspaceScriptHealthSchema = z.enum(["healthy", "unhealthy"]);
 
 export const WorkspaceScriptPayloadSchema = z.object({
   scriptName: z.string(),
+  packageJson: z.object({ path: z.string(), script: z.string() }).optional(),
   type: z.enum(["script", "service"]).optional().default("service"),
   hostname: z.string(),
   port: z.number().int().positive().nullable(),
@@ -5810,6 +6053,88 @@ export const ProviderSubagentUpdateMessageSchema = z.object({
       subagentId: z.string(),
     }),
   ]),
+});
+
+export const SideConversationThreadingSchema = z.enum(["threaded", "single_shot"]);
+
+export const SideAnswerUnavailableReasonSchema = z.enum(["unsupported_provider", "session_closed"]);
+
+export const SideAnswerPayloadSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("answered"),
+    content: z.string(),
+    synthetic: z.boolean(),
+    threading: SideConversationThreadingSchema,
+  }),
+  // `reason` is optional because "unspecified" is a real answer (e.g. an ask that failed
+  // before the manager could classify it), not for version tolerance — pre-fork daemons
+  // never send side-conversation answers at all.
+  z.object({
+    status: z.literal("unavailable"),
+    reason: SideAnswerUnavailableReasonSchema.optional(),
+  }),
+  z.object({ status: z.literal("timed_out"), threading: SideConversationThreadingSchema }),
+  z.object({
+    status: z.literal("failed"),
+    error: z.string(),
+    threading: SideConversationThreadingSchema,
+  }),
+]);
+
+export type SideAnswerPayload = z.infer<typeof SideAnswerPayloadSchema>;
+
+export const SideConversationSnapshotPayloadSchema = z.object({
+  parentAgentId: z.string(),
+  threadId: z.string(),
+  items: z.array(AgentTimelineItemPayloadSchema),
+  pendingQuestion: z.string().nullable(),
+  lastAnswer: SideAnswerPayloadSchema.nullable(),
+});
+
+export type SideConversationSnapshotPayload = z.infer<typeof SideConversationSnapshotPayloadSchema>;
+
+export const SideConversationAskResponseMessageSchema = z.object({
+  type: z.literal("agent.side_conversation.ask.response"),
+  payload: z.object({
+    requestId: z.string(),
+    parentAgentId: z.string(),
+    threadId: z.string(),
+    answer: SideAnswerPayloadSchema,
+    error: z.string().nullable(),
+  }),
+});
+
+export const SideConversationTimelineGetResponseMessageSchema = z.object({
+  type: z.literal("agent.side_conversation.timeline.get.response"),
+  payload: SideConversationSnapshotPayloadSchema.extend({
+    requestId: z.string(),
+    error: z.string().nullable(),
+  }),
+});
+
+export const SideConversationUpdateMessageSchema = z.object({
+  type: z.literal("agent.side_conversation.update"),
+  // subscriptionId is the owned-delivery proof tag; it stays optional for legacy broadcasts.
+  payload: SideConversationSnapshotPayloadSchema.extend({ subscriptionId: z.string().optional() }),
+});
+
+export const SideConversationListResponseMessageSchema = z.object({
+  type: z.literal("agent.side_conversation.list.response"),
+  payload: z.object({
+    requestId: z.string(),
+    parentAgentId: z.string(),
+    threads: z.array(SideConversationSnapshotPayloadSchema),
+    error: z.string().nullable(),
+  }),
+});
+
+export const SideConversationRemovedMessageSchema = z.object({
+  type: z.literal("agent.side_conversation.removed"),
+  payload: z.object({
+    parentAgentId: z.string(),
+    threadId: z.string(),
+    subscriptionId: z.string().optional(),
+  }),
 });
 
 export const SetAgentTimelineSubscriptionResponseMessageSchema = z.object({
@@ -6982,6 +7307,18 @@ export const CheckoutRenameBranchResponseSchema = z.object({
   }),
 });
 
+export const CheckoutBaseRefSetResponseSchema = z.object({
+  type: z.literal("checkout.base_ref.set.response"),
+  payload: z.object({
+    requestId: z.string(),
+    success: z.boolean(),
+    cwd: z.string(),
+    /** Display name of the base now in effect, null when the request failed. */
+    baseRef: z.string().nullable(),
+    error: CheckoutErrorSchema.nullable(),
+  }),
+});
+
 const StashEntrySchema = z.object({
   index: z.number().int().min(0),
   message: z.string(),
@@ -7041,6 +7378,8 @@ export const BranchSuggestionsResponseSchema = z.object({
           committerDate: z.number(),
           hasLocal: z.boolean().optional(),
           hasRemote: z.boolean().optional(),
+          localRefs: z.array(z.string()).optional(),
+          remoteRefs: z.array(z.string()).optional(),
           localAhead: z.number().int().nonnegative().optional(),
           localBehind: z.number().int().nonnegative().optional(),
         }),
@@ -7589,6 +7928,8 @@ export const ProviderUsageDetailSchema = z.object({
 
 export const ProviderUsageSchema = z.object({
   providerId: z.string(),
+  // COMPAT(providerUsageBaseProvider): added in v0.2.X, remove after 2027-02-02 when old clients are unsupported.
+  baseProviderId: z.string().optional(),
   displayName: z.string(),
   status: ProviderUsageStatusSchema,
   planLabel: z.string().nullable(),
@@ -7714,7 +8055,11 @@ export const UsageListReportsUpdateMessageSchema = z.object({
 });
 export const UsageListReportsResponseMessageSchema = z.object({
   type: z.literal("usage.list_reports.response"),
-  payload: z.object({ requestId: z.string(), error: z.string().nullable() }),
+  payload: z.object({
+    requestId: z.string(),
+    reports: z.array(UsageReportEntrySchema).optional(),
+    error: z.string().nullable().optional(),
+  }),
 });
 
 const AgentSlashCommandSchema = z.object({
@@ -8301,6 +8646,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   TunnelExposureCloseResponseSchema,
   NetworkTunnelCreateTicketResponseSchema,
 
+  AgentCompanionUpdateEntryResponseMessageSchema,
+  AgentArtifactsScanResponseMessageSchema,
   BrowserHostRegisterResponseSchema,
   SubscriptionReleaseResponseSchema,
   SessionEventsSetSubscriptionResponseSchema,
@@ -8400,6 +8747,11 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   AgentBackgroundWorkListResponseMessageSchema,
   AgentBackgroundWorkStopResponseMessageSchema,
   AgentBackgroundWorkUpdateMessageSchema,
+  SideConversationAskResponseMessageSchema,
+  SideConversationTimelineGetResponseMessageSchema,
+  SideConversationUpdateMessageSchema,
+  SideConversationListResponseMessageSchema,
+  SideConversationRemovedMessageSchema,
   AgentQueueSyncResponseMessageSchema,
   AgentQueueWithdrawResponseMessageSchema,
   AgentQueuePromoteResponseMessageSchema,
@@ -8419,6 +8771,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   SendAgentMessageResponseMessageSchema,
   AgentProviderSwitchResponseMessageSchema,
   SetVoiceModeResponseMessageSchema,
+  VoiceInputReceiptsReadResponseSchema,
   DaemonGetStatusResponseSchema,
   DaemonTailscaleSetResponseSchema,
   DaemonGetPairingOfferResponseSchema,
@@ -8439,6 +8792,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   SetAgentFeatureResponseMessageSchema,
   AgentConfigApplyResponseMessageSchema,
   AgentDetachResponseMessageSchema,
+  AgentProviderDetachResponseMessageSchema,
   AgentRewindResponseMessageSchema,
   UpdateAgentResponseMessageSchema,
   ProjectRenameResponseSchema,
@@ -8484,6 +8838,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   PullRequestTimelineResponseSchema,
   CheckoutSwitchBranchResponseSchema,
   CheckoutRenameBranchResponseSchema,
+  CheckoutBaseRefSetResponseSchema,
   StashSaveResponseSchema,
   StashPopResponseSchema,
   StashListResponseSchema,
@@ -8667,6 +9022,9 @@ export type SetAgentThinkingResponseMessage = z.infer<typeof SetAgentThinkingRes
 export type SetAgentFeatureResponseMessage = z.infer<typeof SetAgentFeatureResponseMessageSchema>;
 export type AgentConfigApplyResponseMessage = z.infer<typeof AgentConfigApplyResponseMessageSchema>;
 export type AgentDetachResponseMessage = z.infer<typeof AgentDetachResponseMessageSchema>;
+export type AgentProviderDetachResponseMessage = z.infer<
+  typeof AgentProviderDetachResponseMessageSchema
+>;
 export type AgentRewindResponseMessage = z.infer<typeof AgentRewindResponseMessageSchema>;
 export type UpdateAgentResponseMessage = z.infer<typeof UpdateAgentResponseMessageSchema>;
 export type ProjectRenameResponse = z.infer<typeof ProjectRenameResponseSchema>;
@@ -8806,6 +9164,7 @@ export type DictationStreamFinishMessage = z.infer<typeof DictationStreamFinishM
 export type DictationStreamCancelMessage = z.infer<typeof DictationStreamCancelMessageSchema>;
 export type CreateAgentRequestMessage = z.infer<typeof CreateAgentRequestMessageSchema>;
 export type AgentAttachment = z.infer<typeof AgentAttachmentSchema>;
+export type AgentAttachmentWire = z.infer<typeof AgentAttachmentWireSchema>;
 export type ForgeChangeRequestAttachment = z.infer<typeof ForgeChangeRequestAttachmentSchema>;
 export type ForgeIssueAttachment = z.infer<typeof ForgeIssueAttachmentSchema>;
 export type UploadedFileAttachment = z.infer<typeof UploadedFileAttachmentSchema>;
@@ -8861,6 +9220,18 @@ export type LoopStopRequest = z.infer<typeof LoopStopRequestSchema>;
 export type ResumeAgentRequestMessage = z.infer<typeof ResumeAgentRequestMessageSchema>;
 export type DeleteAgentRequestMessage = z.infer<typeof DeleteAgentRequestMessageSchema>;
 export type UpdateAgentRequestMessage = z.infer<typeof UpdateAgentRequestMessageSchema>;
+export type AgentCompanionUpdateEntryRequestMessage = z.infer<
+  typeof AgentCompanionUpdateEntryRequestMessageSchema
+>;
+export type AgentCompanionUpdateEntryResponseMessage = z.infer<
+  typeof AgentCompanionUpdateEntryResponseMessageSchema
+>;
+export type AgentArtifactsScanRequestMessage = z.infer<
+  typeof AgentArtifactsScanRequestMessageSchema
+>;
+export type AgentArtifactsScanResponseMessage = z.infer<
+  typeof AgentArtifactsScanResponseMessageSchema
+>;
 export type ProjectIconSource = z.infer<typeof ProjectIconSourceSchema>;
 export type ProjectRenameRequest = z.infer<typeof ProjectRenameRequestSchema>;
 export type ProjectIconSetRequest = z.infer<typeof ProjectIconSetRequestSchema>;
@@ -8881,6 +9252,9 @@ export type SetAgentThinkingRequestMessage = z.infer<typeof SetAgentThinkingRequ
 export type SetAgentFeatureRequestMessage = z.infer<typeof SetAgentFeatureRequestMessageSchema>;
 export type AgentConfigApplyRequestMessage = z.infer<typeof AgentConfigApplyRequestMessageSchema>;
 export type AgentDetachRequestMessage = z.infer<typeof AgentDetachRequestMessageSchema>;
+export type AgentProviderDetachRequestMessage = z.infer<
+  typeof AgentProviderDetachRequestMessageSchema
+>;
 export type AgentPermissionResponseMessage = z.infer<typeof AgentPermissionResponseMessageSchema>;
 export type CheckoutStatusRequest = z.infer<typeof CheckoutStatusRequestSchema>;
 export type CheckoutStatusResponse = z.infer<typeof CheckoutStatusResponseSchema>;
@@ -8957,6 +9331,8 @@ export type CheckoutSwitchBranchRequest = z.infer<typeof CheckoutSwitchBranchReq
 export type CheckoutSwitchBranchResponse = z.infer<typeof CheckoutSwitchBranchResponseSchema>;
 export type CheckoutRenameBranchRequest = z.infer<typeof CheckoutRenameBranchRequestSchema>;
 export type CheckoutRenameBranchResponse = z.infer<typeof CheckoutRenameBranchResponseSchema>;
+export type CheckoutBaseRefSetRequest = z.infer<typeof CheckoutBaseRefSetRequestSchema>;
+export type CheckoutBaseRefSetResponse = z.infer<typeof CheckoutBaseRefSetResponseSchema>;
 export type StashSaveRequest = z.infer<typeof StashSaveRequestSchema>;
 export type StashSaveResponse = z.infer<typeof StashSaveResponseSchema>;
 export type StashPopRequest = z.infer<typeof StashPopRequestSchema>;
@@ -9126,6 +9502,8 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.customModeIcons]: z.boolean().optional(),
       [CLIENT_CAPS.terminalReflowableSnapshot]: z.boolean().optional(),
       [CLIENT_CAPS.providerSubagents]: z.boolean().optional(),
+      // COMPAT(sideConversations): accept the retired capability from older clients.
+      side_conversations: z.boolean().optional(),
       [CLIENT_CAPS.projectUpdates]: z.boolean().optional(),
       [CLIENT_CAPS.compactProviderSnapshots]: z.boolean().optional(),
       [CLIENT_CAPS.providerSnapshotReferences]: z.boolean().optional(),

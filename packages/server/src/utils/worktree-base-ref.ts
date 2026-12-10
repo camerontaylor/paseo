@@ -227,11 +227,25 @@ function defaultBranchName(s: Snapshot, defaultBaseRef: string): string {
   );
 }
 
+const PASEO_BASE_BRANCH_CONFIG_KEY = "paseo.baseBranch";
+
+/** The base a plain checkout's repository was told to compare against, if any. */
+async function configuredBaseRef(cwd: string, git: RunGitCommand): Promise<string | null> {
+  const result = await git(["config", "--get", PASEO_BASE_BRANCH_CONFIG_KEY], {
+    cwd,
+    acceptExitCodes: [0, 1],
+  });
+  const value = result.stdout.trim();
+  return result.exitCode === 0 && value.length > 0 ? value : null;
+}
+
 /** The name of the branch the repository's default base ref stands for. */
 export async function resolveRepositoryDefaultBranch(
   cwd: string,
   git: RunGitCommand = runGitCommand,
 ): Promise<string | null> {
+  const configured = await configuredBaseRef(cwd, git);
+  if (configured) return configured;
   const s = await readRefs(cwd, git);
   const ref = await defaultRef(cwd, s, git);
   return ref ? defaultBranchName(s, ref) : null;
@@ -290,7 +304,8 @@ export async function resolveCheckoutBase(
   git: RunGitCommand = runGitCommand,
 ): Promise<CheckoutBase> {
   const s = await readRefs(cwd, git);
-  const defaultBaseRef = await defaultRef(cwd, s, git);
+  const configured = checkout.storedBaseRef === null ? await configuredBaseRef(cwd, git) : null;
+  const defaultBaseRef = configured ?? (await defaultRef(cwd, s, git));
   const baseRef =
     checkout.storedBaseRef ?? (defaultBaseRef ? defaultBranchName(s, defaultBaseRef) : null);
   return {

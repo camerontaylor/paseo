@@ -55,12 +55,15 @@ export type AcpConnector = () => AcpStream | Promise<AcpStream>;
 export interface AcpOptions {
   protocol?: "auto" | "v1";
   startupTimeoutMs?: number;
-  /** How long Stop waits for an in-flight prompt to settle after `session/cancel` before retiring the process. Defaults to 10_000ms. */
-  interruptGraceMs?: number;
-  /** How long forced process termination waits after SIGTERM before sending SIGKILL. Defaults to 2_000ms. */
-  interruptKillGraceMs?: number;
-  /** Global discovery returns an empty catalog without spawning a process or opening a session. */
+  /** Global discovery initializes ACP but returns an empty catalog without opening a session. */
   workspaceOnlyCatalog?: boolean;
+  /**
+   * The agent only reports turns another client started as vendor turns, never Paseo's own
+   * prompts, so a vendor `started` during an active prompt is a real peer turn. With this set the
+   * shim opens that turn instead of dropping it, and shows a live `user_message_chunk` while a
+   * vendor turn is open instead of treating it as the prompt's echo.
+   */
+  vendorTurnsAreNeverForeground?: boolean;
   /**
    * For an agent that lists thinking options only for the selected model: discovery selects each
    * model in turn and records the thinking options the agent lists for it, or none.
@@ -69,17 +72,21 @@ export interface AcpOptions {
   waitForInitialCommands?: boolean;
   initialCommandsTimeoutMs?: number;
   /**
-   * For an agent that streams history after its session/load response: publish the session
-   * as ready once this long passes without a history update.
-   */
-  loadReplayQuietPeriodMs?: number;
-  /**
-   * Predicate deciding whether a tool call belongs in the session's timeline, asked once per call
+   * Whether a tool call becomes a timeline row. The shim learns a call's kind from the update
    * on its first update. An excluded call still backs permission requests, but adds no timeline
    * row, does not end the streamed message, does not clear `lastAssistantMessage`, and does not
    * keep the turn open. Defaults to all tool calls.
    */
   includeToolCall?: (toolCall: AcpToolCallSnapshot) => boolean;
+  /** Grace period before an unresponsive turn's interrupt escalates. Defaults to 10s. */
+  interruptGraceMs?: number;
+  /** Grace period after the interrupt kill signal. Defaults to 2s. */
+  interruptKillGraceMs?: number;
+  /**
+   * For an agent that streams history after its session/load response: publish the session
+   * as ready once this long passes without a history update.
+   */
+  loadReplayQuietPeriodMs?: number;
   /**
    * Keep a turn open after `end_turn` while qualifying tool calls are still running,
    * settling once those tools finish and the agent finishes its follow-up reply.
@@ -102,6 +109,7 @@ export interface AcpOptions {
 
 export interface AcpContext {
   sessionId: string;
+  agentCapabilities?: JsonValue;
 }
 
 export interface AcpTurnEndContext extends AcpContext {
@@ -112,6 +120,38 @@ export interface AcpTurnEndContext extends AcpContext {
    * thought or plan came after the last message, or when the reply had no message.
    */
   lastAssistantMessage?: string;
+}
+
+export interface AcpConnectionPolicy {
+  /** False when the negotiated profile never echoes this attachment's submitted text. */
+  echoesUserMessages?: boolean;
+  sendSessionMcpServers?: boolean;
+  steering?: boolean;
+  /** Successful prompt responses carry a shared turn id and role under `_meta.jcode`. */
+  turnCorrelation?: boolean;
+  /** Prompts accept an explicit attachment-local skill selection. */
+  skillSelection?: boolean;
+}
+
+export interface AcpSessionPolicy {
+  steering?: boolean;
+  stopObservedTurns?: boolean;
+  /** `_jcode/detach` is available on this attachment. */
+  detach?: boolean;
+}
+
+/** Prompt state a transformer needs in order to add vendor metadata. */
+export interface AcpPromptInfo {
+  /** `undefined` leaves the selection alone, a name selects, `null` clears. */
+  skill?: string | null;
+}
+
+export interface AcpPromptMetadata {
+  _meta: Record<string, JsonValue>;
+}
+
+export interface AcpPolicyContext extends AcpContext {
+  policy: AcpConnectionPolicy;
 }
 
 export interface AcpConfigAccess {
@@ -166,9 +206,29 @@ export type AcpVendorUpdate =
   | { type: "commands"; commands: readonly ProviderCommand[] }
   | { type: "config"; config: ProviderConfigState }
   | { type: "timeline"; item: ProviderTimelineItem }
-  | { type: "notice"; notice: ProviderNotice };
+  | { type: "notice"; notice: ProviderNotice }
+  | {
+      type: "turn";
+      /** Agent-scoped id; the shim namespaces it. */
+      turnId: string;
+      state: "started" | "completed" | "failed" | "canceled";
+      error?: ProviderError;
+    };
 
 export interface AcpTransformer {
+  initialize?(info: { agentCapabilities: JsonValue }): AcpConnectionPolicy | null;
+  attach?(info: { response: JsonValue }, context: AcpContext): AcpSessionPolicy | null;
+  /** Vendor metadata for a prompt. The shim sends it as `_meta` on `session/prompt`. */
+  prompt?(info: AcpPromptInfo, context: AcpPolicyContext): AcpPromptMetadata | null;
+  /**
+   * Inspects an agent reply that resolved without being canceled, before Paseo accepts it.
+   * Return `{ state: "failed", error }` to report it as a failure. It can run more than once
+   * in a turn, so keep it free of side effects.
+   */
+  turnEnd?(
+    context: AcpTurnEndContext,
+  ): { state: "failed"; error: ProviderError } | null | undefined;
+
   /** Decode an older saved session and supply extension metadata for session/new or session/load. */
   sessionOpen?(context: {
     persistence?: ProviderPersistence;
@@ -183,8 +243,11 @@ export interface AcpTransformer {
   configure?(change: AcpConfigChange, context: AcpConfigureContext): Promise<"handled" | "pass">;
   /** Rewrites every session config snapshot before Paseo sees it. */
   config?(state: ProviderConfigState, context: AcpContext): ProviderConfigState;
-  /** Rewrites each advertised ACP slash command before Paseo sees it. */
-  command?(command: ProviderCommand, context: AcpContext): ProviderCommand;
+  /**
+   * Rewrites each advertised ACP slash command before Paseo sees it. The connection policy lets a
+   * transformer classify skills only when the agent negotiated explicit skill selection.
+   */
+  command?(command: ProviderCommand, context: AcpPolicyContext): ProviderCommand;
   notification?(
     notification: { method: string; params: JsonValue },
     context: AcpContext,
@@ -198,14 +261,6 @@ export interface AcpTransformer {
       previous?: AcpToolCallSnapshot;
     },
   ): AcpToolCallSnapshot;
-  /**
-   * Inspects an agent reply that resolved without being canceled, before Paseo accepts it.
-   * Return `{ state: "failed", error }` to report it as a failure. It can run more than once
-   * in a turn, so keep it free of side effects.
-   */
-  turnEnd?(
-    context: AcpTurnEndContext,
-  ): { state: "failed"; error: ProviderError } | null | undefined;
 }
 
 function buildDefaultAcpCatalogCacheKey(options: ProviderCatalogOptions): string {
@@ -242,6 +297,8 @@ export function runAcpProvider(options: RunAcpProviderOptions): ProviderRegistra
         }),
     // Each command-based session spawns its own process, so it can run behind that session's wrap.
     ...(hasCommand ? { launchWrap: true } : {}),
+    // session/load reports the loaded session's configOptions.
+    restoresSessionConfig: true,
     connect(request) {
       return createAcpProviderConnection(options, request);
     },

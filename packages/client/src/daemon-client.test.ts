@@ -1334,6 +1334,8 @@ test("advertises client capabilities in hello", async () => {
       terminal_reflowable_snapshot: true,
       terminal_chunked_replay: true,
       timeline_notifications: true,
+      companion_stream_port_v1: true,
+      durable_voice_input_v1: true,
       timeline_provider_switches: true,
       plugin_timeline_items: true,
       plugin_binary_payloads: true,
@@ -6622,6 +6624,73 @@ test("renames a branch via RPC", async () => {
   });
 });
 
+test("sets a checkout base ref via RPC", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { checkoutBaseRefSet: true } });
+  await connectPromise;
+
+  const promise = client.setCheckoutBaseRef({
+    cwd: "/tmp/project",
+    baseRef: "origin/develop",
+    requestId: "req-base-ref",
+  });
+  const request = JSON.parse(assertStr(mock.sent[0])) as {
+    message: { type: string; cwd: string; baseRef: string; requestId: string };
+  };
+  expect(request.message).toEqual({
+    type: "checkout.base_ref.set.request",
+    cwd: "/tmp/project",
+    baseRef: "origin/develop",
+    requestId: "req-base-ref",
+  });
+
+  const payload = {
+    requestId: "req-base-ref",
+    success: true,
+    cwd: "/tmp/project",
+    baseRef: "develop",
+    error: null,
+  };
+  mock.triggerMessage(
+    JSON.stringify({
+      type: "session",
+      message: { type: "checkout.base_ref.set.response", payload },
+    }),
+  );
+  await expect(promise).resolves.toEqual(payload);
+});
+
+test("refuses to set a checkout base ref when the host lacks the feature", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen();
+  await connectPromise;
+
+  await expect(
+    client.setCheckoutBaseRef({ cwd: "/tmp/project", baseRef: "origin/develop" }),
+  ).rejects.toThrow("Update the host to change the comparison base.");
+  expect(mock.sent).toHaveLength(0);
+});
+
 test("returns renameBranch business failures", async () => {
   const logger = createMockLogger();
   const mock = createMockTransport();
@@ -9601,77 +9670,91 @@ test.each([
   expect(supportsUsageReports(features)).toBe(expected);
 });
 
-test("uses modern usage RPC when both capabilities are advertised", async () => {
-  const mock = createMockTransport();
-  const client = new DaemonClient({
-    url: "ws://test",
-    clientId: "clsk_unit_test",
-    logger: createMockLogger(),
-    reconnect: { enabled: false },
-    transportFactory: () => mock.transport,
-  });
-  clients.push(client);
-  const connected = client.connect();
-  mock.triggerOpen({ features: { usageSources: true, providerUsageList: true } });
-  await connected;
-  const updates: unknown[] = [];
-  const result = client.listUsageReports(
-    {
+test.each([false, true])(
+  "uses modern usage RPC with terminal reports %s",
+  async (terminalReports) => {
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      logger: createMockLogger(),
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+    const connected = client.connect();
+    mock.triggerOpen({
+      features: {
+        usageSources: true,
+        usageReportsStreaming: terminalReports,
+        providerUsageList: true,
+      },
+    });
+    await connected;
+    const updates: unknown[] = [];
+    const result = client.listUsageReports(
+      {
+        requestId: "modern-usage",
+        reportIds: ["claude:work"],
+        forceRefresh: true,
+      },
+      (report) => updates.push(report),
+    );
+    expect(parseSentFrame(mock.sent[0])).toEqual({
+      type: "usage.list_reports.request",
       requestId: "modern-usage",
+      ...(terminalReports ? { streaming: true } : {}),
       reportIds: ["claude:work"],
       forceRefresh: true,
-    },
-    (report) => updates.push(report),
-  );
-  expect(parseSentFrame(mock.sent[0])).toEqual({
-    type: "usage.list_reports.request",
-    requestId: "modern-usage",
-    reportIds: ["claude:work"],
-    forceRefresh: true,
-  });
-  const payload = {
-    requestId: "modern-usage",
-    reports: [
-      {
-        id: "claude:work",
-        sourceId: "claude",
-        sourceLabel: "Claude",
-        account: { label: "Work" },
-        fetchedAt: "2026-09-30T00:00:00.000Z",
-        report: { status: "available", windows: [] },
-      },
-    ],
-  };
-  const report = payload.reports[0];
-  mock.triggerMessage(
-    wrapSessionMessage({
-      type: "usage.list_reports.update",
-      payload: { requestId: "foreign", report },
-    }),
-  );
-  expect(updates).toEqual([]);
-  mock.triggerMessage(
-    wrapSessionMessage({
-      type: "usage.list_reports.update",
-      payload: { requestId: payload.requestId, report },
-    }),
-  );
-  expect(updates).toEqual([report]);
-  mock.triggerMessage(
-    wrapSessionMessage({
-      type: "usage.list_reports.response",
-      payload: { requestId: payload.requestId, error: null },
-    }),
-  );
-  mock.triggerMessage(
-    wrapSessionMessage({
-      type: "usage.list_reports.update",
-      payload: { requestId: payload.requestId, report },
-    }),
-  );
-  expect(await result).toStrictEqual(payload);
-  expect(updates).toEqual([report]);
-});
+    });
+    const payload = {
+      requestId: "modern-usage",
+      reports: [
+        {
+          id: "claude:work",
+          sourceId: "claude",
+          sourceLabel: "Claude",
+          account: { label: "Work" },
+          fetchedAt: "2026-09-30T00:00:00.000Z",
+          report: { status: "available", windows: [] },
+        },
+      ],
+    };
+    const report = payload.reports[0];
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "usage.list_reports.update",
+        payload: { requestId: "foreign", report },
+      }),
+    );
+    expect(updates).toEqual([]);
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "usage.list_reports.update",
+        payload: { requestId: payload.requestId, report },
+      }),
+    );
+    expect(updates).toEqual([report]);
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "usage.list_reports.response",
+        payload: {
+          requestId: payload.requestId,
+          error: null,
+          ...(terminalReports ? { reports: payload.reports } : {}),
+        },
+      }),
+    );
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "usage.list_reports.update",
+        payload: { requestId: payload.requestId, report },
+      }),
+    );
+    expect(await result).toStrictEqual(payload);
+    expect(updates).toEqual([report]);
+  },
+);
 
 test("rejects usage requests when the host has neither capability", async () => {
   const mock = createMockTransport();
@@ -9770,6 +9853,90 @@ test("usage request timeout detaches its update listener", async () => {
   }
 });
 
+test.each([undefined, null])(
+  "reads terminal usage reports from older hosts with error %s",
+  async (error) => {
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      logger: createMockLogger(),
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+    const connected = client.connect();
+    mock.triggerOpen({ features: { usageSources: true } });
+    await connected;
+    const updates: unknown[] = [];
+    const result = client.listUsageReports({ requestId: "older-usage" }, (report) =>
+      updates.push(report),
+    );
+    expect(parseSentFrame(mock.sent[0])).toEqual({
+      type: "usage.list_reports.request",
+      requestId: "older-usage",
+    });
+    const report = {
+      id: "fixture:one",
+      sourceId: "fixture",
+      sourceLabel: "Fixture",
+      account: {},
+      fetchedAt: "2026-10-08T00:00:00.000Z",
+      report: { status: "available", windows: [] },
+    };
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "usage.list_reports.response",
+        payload: {
+          requestId: "older-usage",
+          reports: [report],
+          ...(error === undefined ? {} : { error }),
+        },
+      }),
+    );
+    expect(await result).toEqual({ requestId: "older-usage", reports: [report] });
+    expect(updates).toEqual([report]);
+  },
+);
+
+test.each([false, true])(
+  "usage failures reject with the daemon error with streaming %s",
+  async (streaming) => {
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      logger: createMockLogger(),
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+    const connected = client.connect();
+    mock.triggerOpen({ features: { usageSources: true, usageReportsStreaming: streaming } });
+    await connected;
+    const result = client.listUsageReports({ requestId: "failed-usage" });
+    const rejected = expect(result).rejects.toThrow("quota service down");
+    mock.triggerMessage(
+      wrapSessionMessage(
+        streaming
+          ? {
+              type: "usage.list_reports.response",
+              payload: { requestId: "failed-usage", reports: [], error: "quota service down" },
+            }
+          : {
+              type: "rpc_error",
+              payload: {
+                requestId: "failed-usage",
+                requestType: "usage.list_reports.request",
+                code: "usage_list_reports_failed",
+                error: "quota service down",
+              },
+            },
+      ),
+    );
+    await rejected;
+  },
+);
 test("sending a message waits for slow run startup and sends once", async () => {
   useHeartbeatClock();
   const transport = createMockTransport();

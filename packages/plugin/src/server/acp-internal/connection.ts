@@ -18,6 +18,7 @@ import {
   type CreateElicitationRequest,
   type CreateElicitationResponse,
   type NewSessionResponse,
+  type PromptResponse,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionConfigOption,
@@ -39,7 +40,9 @@ import type {
   AcpConfigAccess,
   AcpConfigChange,
   AcpConfigureContext,
+  AcpConnectionPolicy,
   AcpRequest,
+  AcpSessionPolicy,
   AcpToolCallSnapshot,
   AcpTransformer,
   AcpTurnEndContext,
@@ -69,16 +72,46 @@ import {
   type ProviderPermissionResponse,
   type ProviderToolCallDetail,
   type ProviderPersistence,
+  type ProviderPrompt,
   type ProviderSessionConfig,
   type ProviderSetting,
   type ProviderTimelineItem,
   type ProviderUsage,
 } from "../provider.js";
 
+/**
+ * How long a cancelled vendor turn may take to report its own terminal before Paseo ends it
+ * locally. The agent aborts the turn and answers `session/cancel` promptly; this only bounds a
+ * daemon that acknowledges the cancel and never reports the end.
+ */
+const VENDOR_TURN_CANCEL_GRACE_MS = 1_000;
+
+// Contract: jcode docs/ACP_FORK_INTERFACE.md, "Turn correlation on prompt responses". Both
+// fields are required together under `_meta.jcode`; anything else is treated as absent
+// correlation, which keeps the legacy behavior instead of guessing an attribution.
+const promptCorrelationSchema = z.object({
+  _meta: z.object({
+    jcode: z.object({
+      turnId: z.string().nullable(),
+      role: z.enum(["origin", "steer", "none"]),
+    }),
+  }),
+});
+
+function mergePolicy<T extends object>(current: T, next: T | null | undefined): T {
+  if (!next) return current;
+  const merged = { ...current };
+  for (const key of Object.keys(next) as (keyof T)[]) {
+    if (next[key] !== undefined && current[key] !== false) merged[key] = next[key];
+  }
+  return merged;
+}
+
 const ADAPTER_CAPABILITIES = [
   "prompt.message",
   "prompt.command",
   "session.configure",
+  "session.detach",
   "permission",
   "request.cancel",
 ] as const;
@@ -128,6 +161,9 @@ export async function createAcpProviderConnection(
     emit: () => undefined,
   });
   const supportedCapabilities: ProviderCapability[] = [...ADAPTER_CAPABILITIES];
+  if (options.acpOptions?.vendorTurnsAreNeverForeground)
+    supportedCapabilities.push("session.shared_turns");
+  if (probe.connectionPolicy.steering === true) supportedCapabilities.push("prompt.steer");
   // A connector stream has no process of its own to wrap.
   if (options.command) supportedCapabilities.push("session.launch_wrap");
   if (probe.agentCapabilities.promptCapabilities?.image) {
@@ -139,7 +175,10 @@ export async function createAcpProviderConnection(
   if (probe.agentCapabilities.loadSession) {
     supportedCapabilities.push("session.persistence");
   }
-  if (options.acpOptions?.deferTurnOnRunningTools) {
+  if (
+    options.acpOptions?.deferTurnOnRunningTools &&
+    !supportedCapabilities.includes("prompt.steer")
+  ) {
     supportedCapabilities.push("prompt.steer");
   }
   const capabilities = negotiateProviderCapabilities(request.capabilities, supportedCapabilities);
@@ -253,13 +292,15 @@ export async function createAcpProviderConnection(
     },
     async close() {
       if (closePromise) return closePromise;
+      // The boundary stops delivering events once it closes, so report the turn this close ends
+      // while listeners still receive them.
+      for (const session of sessions.values()) session.runtime.closeVendorTurn();
       closed = true;
       closePromise = (async () => {
         const closingWarmProbe = disposeWarmProbe();
         for (const controller of cancellable.values()) {
           controller.abort(new Error("ACP provider connection closed"));
         }
-        await Promise.all(inFlight);
         const active = [...sessions.values()];
         sessions.clear();
         await Promise.all([
@@ -267,6 +308,10 @@ export async function createAcpProviderConnection(
           ...retiring,
           ...active.map(({ runtime }) => runtime.closeSession()),
         ]);
+        // Closing the transports releases admissions waiting on active prompts, so the drain of
+        // in-flight operations runs after the sessions close. Operations that were still opening
+        // a session observe closed and close their own runtime.
+        await Promise.all(inFlight);
         listeners.clear();
       })();
       return closePromise;
@@ -301,6 +346,15 @@ function validateAdmission(
     return;
   }
   if (!("sessionId" in input)) {
+    requireProviderCapabilities(state.capabilities, input);
+    return;
+  }
+  // Close and detach are idempotent: a repeated request for a session this attachment already
+  // released still succeeds without touching the provider.
+  if (
+    (input.type === "session.close" || input.type === "session.detach") &&
+    !state.sessions.has(input.sessionId)
+  ) {
     requireProviderCapabilities(state.capabilities, input);
     return;
   }
@@ -349,7 +403,7 @@ async function dispatch(
       return;
     case "session.prompt": {
       const session = requireSession(state, input.sessionId);
-      await mutateSession(session, () => session.runtime.prompt(input));
+      await mutateSession(session, session.runtime.preparePrompt(input));
       return;
     }
     case "session.interrupt": {
@@ -357,6 +411,15 @@ async function dispatch(
       const result = await session.runtime.interrupt();
       state.emit({ type: "request.completed", requestId: input.requestId });
       if (result.retired) state.retireSession(input.sessionId, result.error);
+      return;
+    }
+    case "session.detach": {
+      const session = state.sessions.get(input.sessionId);
+      if (session) {
+        await session.runtime.detach();
+        state.sessions.delete(input.sessionId);
+      }
+      state.emit({ type: "request.completed", requestId: input.requestId });
       return;
     }
     case "session.permission":
@@ -608,6 +671,21 @@ interface ActivePrompt {
   lastAssistantMessage?: string;
 }
 
+function newActivePrompt(turnId: string, settled: Promise<void>): ActivePrompt {
+  return {
+    turnId,
+    settled,
+    cancelling: false,
+    retired: false,
+    wirePromptsInFlight: 1,
+    wirePromptLane: Promise.resolve(),
+    lastPromptResponseWireSeq: null,
+    crossedEndTurn: false,
+    replyState: "idle",
+    deferred: null,
+  };
+}
+
 const DEFAULT_DEFERRED_SETTLE_DELAY_MS = 500;
 const DEFAULT_INTERRUPT_GRACE_MS = 10_000;
 const DEFAULT_INTERRUPT_KILL_GRACE_MS = 2_000;
@@ -631,8 +709,12 @@ interface AcpToolCallState extends AcpToolCallPresentation {
 class AcpRuntime {
   readonly connection: ClientSideConnection;
   agentCapabilities: AgentCapabilities = {};
+  connectionPolicy: AcpConnectionPolicy = {};
+  private sessionPolicy: AcpSessionPolicy = {};
+  private sharedTurns = false;
   nativeSessionId = "";
   private readonly child: ChildProcessWithoutNullStreams | null;
+  private readonly transportFailure: Promise<void>;
   private emit: (event: ProviderEvent) => void;
   private readonly messages = new Map<string, string>();
   private readonly toolCalls = new Map<string, AcpToolCallState>();
@@ -645,6 +727,7 @@ class AcpRuntime {
   private readonly permissions = new Map<string, PendingPermission>();
   private elicitationSequence = 0;
   private readonly transformers: readonly AcpTransformer[];
+  private readonly vendorTurnsAreNeverForeground: boolean;
   private configOptions: SessionConfigOption[] = [];
   private modes: NewSessionResponse["modes"] = null;
   private commandWaiter: (() => void) | null = null;
@@ -671,6 +754,7 @@ class AcpRuntime {
   private closePromise: Promise<void> | null = null;
   private activeInterrupt: Promise<InterruptResult> | null = null;
   private activeRetirement: Promise<InterruptResult> | null = null;
+  private deferredRetirement: Promise<InterruptResult> | null = null;
   private pendingRetirement: { turnId: string; error?: ProviderError } | null = null;
   private retirementFinalized = false;
   private processFailed = false;
@@ -686,11 +770,47 @@ class AcpRuntime {
   }) => Promise<void>;
   private readonly whenConnectorClosed: () => Promise<void> | null;
   private notificationLane: Promise<void> = Promise.resolve();
+  private promptLane: Promise<void> = Promise.resolve();
   private incomingWireSeq = 0;
   private readonly sessionUpdateWireSeqs: number[] = [];
   private autoAccept = false;
+  private hasToolPolicy = false;
   private activePrompt: ActivePrompt | null = null;
   private lastUsage: ProviderUsage = {};
+  private readonly outstandingSteers = new Map<
+    string,
+    { attachedTurnId: string; settled: Promise<void> }
+  >();
+  /** A prompt admitted but not sent yet, waiting for an open vendor turn to end. */
+  private parkedAdmission: { cancel(): void } | null = null;
+  private vendorTurnCancelTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Bumped by a user stop; a prompt admitted before it is dropped instead of sent. */
+  private stopGeneration = 0;
+  /**
+   * The vendor turn a transformer reported and Paseo did not prompt. Only one can be
+   * open: the agent runs one turn at a time, so a new start means the old turn is over.
+   */
+  private vendorTurn: {
+    turnId: string;
+    remoteTurnId: string;
+    settled: Promise<void>;
+    resolve(): void;
+  } | null = null;
+  /** One FIFO slot per inbound session/update, so vendor updates can follow them. */
+  private readonly updateSlots = new UpdateSlots();
+  private readonly promptResponses = new PromptResponseOrder();
+  private readonly steerEchoes = new Map<string, string>();
+  private detachPromise: Promise<void> | null = null;
+  private detached = false;
+  /** Shared execution ids whose terminal or usage has already been published. */
+  private readonly settledSharedTurns = new Set<string>();
+  private readonly settledLocalTurns = new Set<string>();
+  private readonly reportedSharedUsage = new Set<string>();
+  private readonly localTurnIds = new Map<string, string>();
+  private bufferedUserChunk: Extract<
+    SessionUpdate,
+    { sessionUpdate: "user_message_chunk" }
+  > | null = null;
 
   static async start(options: StartRuntimeOptions): Promise<AcpRuntime> {
     options.signal?.throwIfAborted();
@@ -754,6 +874,14 @@ class AcpRuntime {
         : await initialize;
       options.signal?.throwIfAborted();
       runtime.agentCapabilities = initialized.agentCapabilities ?? {};
+      for (const transformer of runtime.transformers) {
+        runtime.connectionPolicy = mergePolicy(
+          runtime.connectionPolicy,
+          transformer.initialize?.({
+            agentCapabilities: jsonValue(runtime.agentCapabilities),
+          }),
+        );
+      }
       return runtime;
     } catch (error) {
       await runtime.close();
@@ -776,12 +904,20 @@ class AcpRuntime {
     this.whenConnectorClosed = whenConnectorClosed;
     this.emit = options.emit;
     this.transformers = options.options.transformers ?? [];
+    this.vendorTurnsAreNeverForeground =
+      options.options.acpOptions?.vendorTurnsAreNeverForeground === true;
     const client: Client = {
       requestPermission: (request) => this.requestPermission(request),
       createElicitation: (request) => this.createElicitation(request),
       sessionUpdate: (notification) => {
         const wireSeq = this.sessionUpdateWireSeqs.shift() ?? ++this.incomingWireSeq;
-        return this.enqueueNotification(() => this.sessionUpdate(notification, wireSeq));
+        return this.enqueueNotification(() => {
+          try {
+            this.sessionUpdate(notification, wireSeq);
+          } finally {
+            this.updateSlots.settleDelivered(notification);
+          }
+        });
       },
     };
     this.connection = new ClientSideConnection(
@@ -789,29 +925,40 @@ class AcpRuntime {
       routeIncomingMessages(
         stream,
         (method, params) => this.vendorNotification(method, params),
+        this.updateSlots,
+        this.promptResponses,
         (message) => this.observeWireMessage(message),
       ),
     );
-    void this.connection.closed.then(() => {
-      if (child) {
-        // The pipe can close and reject pending RPCs before the child emits "close".
-        this.hadWorkAtTransportClose = this.hasPendingWork();
-      } else {
-        this.handleUnexpectedExit("ACP transport closed unexpectedly");
+    const processClosed = child
+      ? new Promise<void>((resolve) => child.once("close", () => resolve()))
+      : null;
+    // EOF can precede the subprocess close event. Preserve its exit diagnostic and
+    // publish failure before rejected RPCs release pending steering work.
+    this.transportFailure = this.connection.closed.then(async () => {
+      // The pipe can close and reject pending RPCs before the child emits "close".
+      if (processClosed) this.hadWorkAtTransportClose = this.hasPendingWork();
+      await this.drainNotifications();
+      if (processClosed) {
+        await settlesWithin(processClosed, 1_000);
+        return undefined;
       }
+      this.handleUnexpectedExit("ACP transport closed unexpectedly");
       return undefined;
     });
     child?.on("error", (error) => {
       const message = describeError(error);
+      if (this.processFailed) return;
       this.processFailed = true;
       this.processFailureMessage = message;
+      if (!this.closing && this.nativeSessionId) {
+        this.emit({
+          type: "session.runtime_failed",
+          sessionId: this.options.boundarySessionId,
+          error: { message },
+        });
+      }
       this.settlePendingWork(message);
-      if (this.closing || !this.nativeSessionId) return;
-      this.emit({
-        type: "session.runtime_failed",
-        sessionId: this.options.boundarySessionId,
-        error: { message },
-      });
     });
     child?.once("close", (code, signal) => {
       this.handleUnexpectedExit(`ACP process exited (${signal ?? code ?? "unknown"})`);
@@ -833,12 +980,14 @@ class AcpRuntime {
     this.emit = binding.emit;
   }
 
+  // eslint-disable-next-line complexity
   async open(
     input: Extract<ProviderInput, { type: "session.open" }>,
     connectionCapabilities: readonly ProviderCapability[],
     isConnectionClosed: () => boolean,
   ): Promise<readonly ProviderCapability[]> {
-    const mcpServers = toAcpMcpServers(input.config);
+    const mcpServers =
+      this.connectionPolicy.sendSessionMcpServers === false ? [] : toAcpMcpServers(input.config);
     this.mcpServerNames = mcpServers.map((server) => server.name);
     let nativeSessionId = readNativeSessionId(input.persistence);
     const metadata: Record<string, unknown> = {};
@@ -858,16 +1007,22 @@ class AcpRuntime {
       // so the native id must be registered first for them to pass the session filter.
       this.nativeSessionId = nativeSessionId;
       this.replayWindow = input.history === "replay" ? "replay" : "skip";
-      response = await this.call(
-        this.connection.loadSession({
-          sessionId: nativeSessionId,
-          cwd: input.config.cwd,
-          mcpServers,
-          ...(meta ? { _meta: meta } : {}),
-        }),
-      );
-      await this.drainNotifications();
-      if (!this.options.options.acpOptions?.loadReplayQuietPeriodMs) this.replayWindow = null;
+      try {
+        response = await this.call(
+          this.connection.loadSession({
+            sessionId: nativeSessionId,
+            cwd: input.config.cwd,
+            mcpServers,
+            ...(meta ? { _meta: meta } : {}),
+          }),
+        );
+        await this.drainNotifications();
+      } finally {
+        if (!this.options.options.acpOptions?.loadReplayQuietPeriodMs) this.replayWindow = null;
+      }
+      // Replayed chunks leave their fallback ids behind; the live stream that follows starts
+      // its own items even when the agent replays without message ids.
+      this.fallbackChunkIds.clear();
     } else {
       const newSession = await this.call(
         this.connection.newSession({
@@ -881,15 +1036,19 @@ class AcpRuntime {
     }
     this.modes = response.modes ?? null;
     this.configOptions = response.configOptions ?? [];
+    for (const transformer of this.transformers) {
+      this.sessionPolicy = mergePolicy(
+        this.sessionPolicy,
+        transformer.attach?.(
+          { response: jsonValue(response) },
+          { sessionId: input.sessionId, agentCapabilities: jsonValue(this.agentCapabilities) },
+        ),
+      );
+    }
+    this.sharedTurns = connectionCapabilities.includes("session.shared_turns");
+    this.hasToolPolicy = Boolean(input.config.toolPolicy);
     await this.applyInitialConfig(input.config);
-    const sessionCapabilities = connectionCapabilities.filter(
-      (capability) =>
-        capability !== "session.configure" ||
-        this.options.options.acpOptions?.autoAcceptMode !== undefined ||
-        this.modes !== null ||
-        this.configOptions.length > 0 ||
-        this.transformers.some((transformer) => transformer.configure !== undefined),
-    );
+    const sessionCapabilities = this.sessionCapabilities(connectionCapabilities);
     this.emit({
       type: "session.opened",
       requestId: input.requestId,
@@ -900,6 +1059,7 @@ class AcpRuntime {
       title: input.config.title,
       cwd: input.config.cwd,
     });
+    this.emitOmittedMcpNotice(input);
     this.emitConfig();
     await this.finishSessionOpen(isConnectionClosed);
     this.canReopen =
@@ -920,6 +1080,42 @@ class AcpRuntime {
     }
     if (this.processFailed && !isConnectionClosed()) {
       throw new Error(this.processFailureMessage ?? "ACP process exited during session open");
+    }
+  }
+
+  /** The agent and this attachment negotiated steering into a running shared turn. */
+  private steersSharedTurns(): boolean {
+    return this.connectionPolicy.steering === true && this.sessionPolicy.steering === true;
+  }
+
+  private sessionCapabilities(
+    connectionCapabilities: readonly ProviderCapability[],
+  ): ProviderCapability[] {
+    // The fork setting remains configurable without native mode options.
+    const sessionCapabilities = connectionCapabilities.filter(
+      (capability) =>
+        capability !== "session.detach" &&
+        (capability !== "prompt.steer" ||
+          this.options.options.acpOptions?.deferTurnOnRunningTools !== undefined ||
+          this.steersSharedTurns()),
+    );
+    if (this.sessionPolicy.detach === true) sessionCapabilities.push("session.detach");
+    return sessionCapabilities;
+  }
+
+  private emitOmittedMcpNotice(input: Extract<ProviderInput, { type: "session.open" }>): void {
+    const omittedServers = Object.keys(input.config.mcpServers);
+    if (this.connectionPolicy.sendSessionMcpServers === false && omittedServers.length > 0) {
+      this.emit({
+        type: "session.notice",
+        sessionId: input.sessionId,
+        notice: {
+          id: "acp-session-mcp-omitted",
+          severity: "info",
+          title: "Session MCP servers were not sent",
+          description: `${omittedServers.join(", ")}. Configure these servers in the agent's own MCP configuration.`,
+        },
+      });
     }
   }
 
@@ -973,22 +1169,380 @@ class AcpRuntime {
     await this.applyNativeConfigChange({ target: "model", value: model });
   }
 
-  async prompt(input: Extract<ProviderInput, { type: "session.prompt" }>): Promise<void> {
-    if (this.closing || this.processFailed || this.activeRetirement) {
-      throw new Error("ACP session is closed");
+  preparePrompt(input: Extract<ProviderInput, { type: "session.prompt" }>): () => Promise<void> {
+    const stopGeneration = this.stopGeneration;
+    return () => this.prompt(input, stopGeneration);
+  }
+
+  private prompt(
+    input: Extract<ProviderInput, { type: "session.prompt" }>,
+    stopGeneration: number,
+  ): Promise<void> {
+    if (this.detached) return Promise.reject(new Error("Session was detached from the agent"));
+    if (this.closing || this.processFailed || this.deferredRetirement || this.activeRetirement) {
+      return Promise.reject(new Error("ACP session is closed"));
     }
+    this.assertPromptSelection(input.prompt);
     if (input.prompt.delivery === "steer") {
-      this.steerDeferredPrompt(input);
+      // A turn deferred on running background tools takes steers into its follow-up reply. An
+      // agent without shared-turn steering can be steered only then; the deferred path refuses
+      // the steer otherwise.
+      if (this.activePrompt?.deferred || !this.steersSharedTurns()) {
+        this.steerDeferredPrompt(input);
+        return Promise.resolve();
+      }
+      return this.steer(input);
+    }
+    // A stop cancels the prompts waiting when it is pressed, not prompts admitted after it.
+    const admission = this.promptLane.then(() => this.admitPrompt(input, stopGeneration));
+    this.promptLane = admission.catch(() => undefined);
+    return admission;
+  }
+
+  /**
+   * Explicit skill selection is an advertised jcode extension. Silent removal would leave the
+   * client believing the selection took effect; a steer cannot carry it either, because the
+   * daemon may insert the prompt into a turn that already started.
+   */
+  private assertPromptSelection(prompt: ProviderPrompt): void {
+    if (prompt.skill === undefined) return;
+    if (this.connectionPolicy.skillSelection !== true) {
+      throw new Error("This agent does not advertise explicit skill selection");
+    }
+    if (prompt.delivery === "steer") {
+      throw new Error("A skill selection needs an idle session");
+    }
+  }
+
+  private promptMetadata(prompt: ProviderPrompt): Record<string, JsonValue> | undefined {
+    let metadata: Record<string, JsonValue> | undefined;
+    for (const transformer of this.transformers) {
+      const transformed = transformer.prompt?.(
+        { skill: prompt.skill },
+        { sessionId: this.options.boundarySessionId, policy: this.connectionPolicy },
+      );
+      if (transformed?._meta) metadata = Object.assign(metadata ?? {}, transformed._meta);
+    }
+    return metadata;
+  }
+
+  private promptParams(prompt: ProviderPrompt) {
+    const metadata = this.promptMetadata(prompt);
+    return {
+      sessionId: this.nativeSessionId,
+      prompt: toAcpPrompt(prompt),
+      ...(metadata === undefined ? {} : { _meta: metadata }),
+    };
+  }
+
+  private classifyCommands(commands: readonly ProviderCommand[]): ProviderCommand[] {
+    const context = { sessionId: this.options.boundarySessionId, policy: this.connectionPolicy };
+    return commands.map((command) => {
+      let entry = command;
+      for (const transformer of this.transformers) {
+        entry = transformer.command?.(entry, context) ?? entry;
+      }
+      return entry;
+    });
+  }
+
+  /** Terminal identities are only needed to suppress a late duplicate; bound a long session. */
+  private remember(set: Set<string>, key: string): void {
+    set.add(key);
+    if (set.size > 1_024) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+  }
+
+  private rememberTurn(remoteTurnId: string, localTurnId: string): void {
+    this.localTurnIds.set(remoteTurnId, localTurnId);
+    if (this.localTurnIds.size > 1_024) {
+      const oldest = this.localTurnIds.keys().next().value;
+      if (oldest !== undefined) this.localTurnIds.delete(oldest);
+    }
+  }
+
+  private promptCorrelation(
+    response: unknown,
+  ): { turnId: string | null; role: "origin" | "steer" | "none" } | null {
+    if (this.connectionPolicy.turnCorrelation !== true) return null;
+    const parsed = promptCorrelationSchema.safeParse(jsonValue(response));
+    if (!parsed.success) return null;
+    return parsed.data._meta.jcode;
+  }
+
+  /** Emits one terminal for a local turn, so a correlated shared turn cannot complete twice. */
+  private endLocalTurn(
+    turnId: string,
+    state: "completed" | "failed" | "canceled",
+    error?: ProviderError,
+    options?: { preserveQualifyingOpenTools?: boolean; suppressTrailingToolEcho?: boolean },
+  ): boolean {
+    if (this.settledLocalTurns.has(turnId)) return false;
+    this.remember(this.settledLocalTurns, turnId);
+    this.finishPromptTurn(turnId, state, error, options);
+    return true;
+  }
+
+  /**
+   * Several prompt responses can name one shared execution. The first one settles its terminal;
+   * later responses, including a vendor `_jcode/turn` terminal for the same id, publish nothing.
+   */
+  private finishSharedTurn(
+    remoteTurnId: string,
+    localTurnId: string,
+    state: "completed" | "failed" | "canceled",
+    error?: ProviderError,
+  ): boolean {
+    this.rememberTurn(remoteTurnId, localTurnId);
+    const alreadySettled = this.settledSharedTurns.has(remoteTurnId);
+    if (!alreadySettled) this.remember(this.settledSharedTurns, remoteTurnId);
+    // The prompt owns the visible turn. A peer bracket for the same execution closes without a
+    // second terminal, and its open chunk is flushed by the shutdown below.
+    if (this.vendorTurn?.remoteTurnId === remoteTurnId) {
+      this.endVendorTurn(state, error, { emitTerminal: false });
+    }
+    // A vendor terminal can settle the shared execution before this response arrives. Settle this
+    // local id anyway; `endLocalTurn` deduplicates when the bracket already used the same id.
+    return this.endLocalTurn(localTurnId, state, error);
+  }
+
+  /** Usage belongs to the execution, not to every response that shared it. */
+  private reportPromptUsage(
+    correlation: { turnId: string | null; role: "origin" | "steer" | "none" },
+    localTurnId: string,
+    response: unknown,
+  ): void {
+    if (correlation.role !== "origin" || correlation.turnId === null) return;
+    if (this.reportedSharedUsage.has(correlation.turnId)) return;
+    this.remember(this.reportedSharedUsage, correlation.turnId);
+    const usage = (jsonValue(response) as { usage?: unknown }).usage;
+    if (!usage || typeof usage !== "object" || Array.isArray(usage)) return;
+    const value = usage as Record<string, unknown>;
+    const numeric = (key: string): number | undefined =>
+      typeof value[key] === "number" ? (value[key] as number) : undefined;
+    const inputTokens = numeric("inputTokens");
+    const outputTokens = numeric("outputTokens");
+    const cachedInputTokens = numeric("cachedReadTokens");
+    if (
+      inputTokens === undefined &&
+      outputTokens === undefined &&
+      cachedInputTokens === undefined
+    ) {
       return;
     }
-    const active = this.activePrompt;
-    if (active) {
+    this.emit({
+      type: "session.usage",
+      sessionId: this.options.boundarySessionId,
+      turnId: localTurnId,
+      usage: { inputTokens, outputTokens, cachedInputTokens },
+    });
+  }
+
+  private async steer(input: Extract<ProviderInput, { type: "session.prompt" }>): Promise<void> {
+    const turnId = this.activePrompt?.turnId ?? this.vendorTurn?.turnId;
+    const clientMessageId = input.prompt.clientMessageId;
+    if (!turnId) {
+      this.emit({
+        type: "session.prompt_result",
+        sessionId: this.options.boundarySessionId,
+        clientMessageId,
+        result: { type: "failed", error: { message: "No active turn to steer" } },
+      });
+      return;
+    }
+    const text = promptEchoText(input.prompt);
+    if (text && this.connectionPolicy.echoesUserMessages !== false) {
+      this.steerEchoes.set(clientMessageId, text);
+    }
+    this.emit({
+      type: "timeline.item",
+      sessionId: this.options.boundarySessionId,
+      item: {
+        type: "user_message",
+        id: clientMessageId,
+        clientMessageId,
+        text,
+      },
+    });
+    const rolloverId = `acp:${clientMessageId}`;
+    const releaseResponse = this.promptResponses.register();
+    const settled = this.call(this.connection.prompt(this.promptParams(input.prompt))).then(
+      async (response) => {
+        await this.drainNotifications();
+        this.expireSteerEcho(clientMessageId);
+        const correlation = this.promptCorrelation(response);
+        if (this.activePrompt?.turnId === rolloverId) {
+          this.activePrompt = null;
+          const state = response.stopReason === "cancelled" ? "canceled" : "completed";
+          // A steer response names the shared execution but does not own its terminal: the
+          // origin response (or the vendor turn) does. Only an uncorrelated or role-none
+          // response keeps the legacy rollover behavior.
+          if (correlation?.role === "origin" && correlation.turnId !== null) {
+            // A pending steer can become the origin of a new execution. Its local rollover turn
+            // is the visible owner and must settle here even though the request was a steer.
+            this.reportPromptUsage(correlation, rolloverId, response);
+            this.finishSharedTurn(correlation.turnId, rolloverId, state);
+          } else if (correlation === null || correlation.role === "none") {
+            this.endLocalTurn(rolloverId, state);
+          }
+        }
+        releaseResponse();
+        return undefined;
+      },
+      async (error) => {
+        await this.drainNotifications();
+        this.expireSteerEcho(clientMessageId);
+        const isRollover = this.activePrompt?.turnId === rolloverId;
+        if (isRollover) this.activePrompt = null;
+        if (this.closing || this.processFailed) {
+          releaseResponse();
+          return;
+        }
+        if (isRollover) {
+          this.terminalizeTransientItems("failed");
+          this.emit({
+            type: "session.turn",
+            sessionId: this.options.boundarySessionId,
+            turnId: rolloverId,
+            state: "failed",
+            error: { message: describeError(error) },
+          });
+        }
+        this.emit({
+          type: "session.notice",
+          sessionId: this.options.boundarySessionId,
+          notice: {
+            id: `acp-steer-${clientMessageId}`,
+            severity: "warning",
+            title: "Steering failed",
+            description: describeError(error),
+          },
+        });
+        releaseResponse();
+      },
+    );
+    const wasPending = this.outstandingSteers.size > 0;
+    this.outstandingSteers.set(clientMessageId, { attachedTurnId: turnId, settled });
+    if (!wasPending) this.emitPendingWork(true);
+    void settled.finally(() => {
+      if (this.outstandingSteers.delete(clientMessageId) && this.outstandingSteers.size === 0) {
+        this.emitPendingWork(false);
+      }
+    });
+    this.emit({
+      type: "session.prompt_result",
+      sessionId: this.options.boundarySessionId,
+      clientMessageId,
+      result: { type: "steer", turnId },
+    });
+  }
+
+  /** Keeps the last reported usage current and publishes it for this turn. */
+  private recordWireUsage(usage: NonNullable<PromptResponse["usage"]>, turnId: string): void {
+    this.lastUsage = {
+      ...this.lastUsage,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cachedInputTokens: usage.cachedReadTokens ?? undefined,
+    };
+    this.emit({
+      type: "session.usage",
+      sessionId: this.options.boundarySessionId,
+      turnId,
+      usage: this.lastUsage,
+    });
+  }
+
+  /**
+   * Settles the wire response of an admitted prompt: usage, turn end, deferral, and the shared
+   * or vendor turn bookkeeping that decides who owns the turn's terminal event.
+   */
+  private async settleWirePrompt({
+    activePrompt,
+    response,
+    turnId,
+    releaseResponse,
+  }: {
+    activePrompt: ActivePrompt;
+    response: PromptResponse;
+    turnId: string;
+    releaseResponse: () => void;
+  }): Promise<void> {
+    const correlation = this.promptCorrelation(response);
+    const sharedExecution = correlation?.turnId != null && correlation.role !== "none";
+    if (activePrompt.retired) {
+      releaseResponse();
+      return;
+    }
+    if (response.usage && !sharedExecution) this.recordWireUsage(response.usage, turnId);
+    const state = response.stopReason === "cancelled" ? "canceled" : "completed";
+    if (state === "completed" && !sharedExecution) {
+      if (this.failTurnIfNeeded(activePrompt, response.stopReason, turnId, releaseResponse)) return;
+    }
+    if (await this.deferTurnIfNeeded(activePrompt, response, sharedExecution, releaseResponse))
+      return;
+    if (this.activePrompt?.turnId === turnId) this.activePrompt = null;
+    this.finishTurnPermissions(turnId);
+    if (correlation === null || correlation.role === "none" || correlation.turnId === null) {
+      this.endLocalTurn(turnId, state);
+    } else {
+      this.reportPromptUsage(correlation, turnId, response);
+      this.finishSharedTurn(correlation.turnId, turnId, state);
+    }
+    releaseResponse();
+  }
+
+  /** Ends the turn as failed when the provider reported a failure; true when it did. */
+  private failTurnIfNeeded(
+    activePrompt: ActivePrompt,
+    stopReason: PromptResponse["stopReason"],
+    turnId: string,
+    releaseResponse: () => void,
+  ): boolean {
+    const failure = this.evaluateTurnEnd(activePrompt, stopReason);
+    if (!failure) return false;
+    this.finishTurnPermissions(turnId);
+    if (this.activePrompt?.turnId === turnId) this.activePrompt = null;
+    this.endLocalTurn(turnId, "failed", failure.error);
+    releaseResponse();
+    return true;
+  }
+
+  /**
+   * Hands the turn to the deferred path when the provider ended it with background tools running;
+   * true when it did. The wire is released first, because updates that follow end_turn (a tool
+   * reclassified as a daemon) decide whether to defer, and settling a deferred turn waits on them.
+   */
+  private async deferTurnIfNeeded(
+    activePrompt: ActivePrompt,
+    response: PromptResponse,
+    sharedExecution: boolean,
+    releaseResponse: () => void,
+  ): Promise<boolean> {
+    if (sharedExecution || response.stopReason !== "end_turn") return false;
+    if (this.options.options.acpOptions?.deferTurnOnRunningTools === undefined) return false;
+    releaseResponse();
+    await this.drainNotifications();
+    if (!this.shouldDeferTurn(activePrompt)) return false;
+    await this.settleDeferredPrompt(activePrompt);
+    return true;
+  }
+
+  private async admitPrompt(
+    input: Extract<ProviderInput, { type: "session.prompt" }>,
+    stopGeneration: number,
+  ): Promise<void> {
+    while (this.activePrompt) {
+      const active = this.activePrompt;
+      // Replacing a foreground prompt is not a user stop of the prompts queued behind it.
       if (active.deferred && active.wirePromptsInFlight === 0) {
         // Wire session/prompt already resolved; finish the deferred turn without sending
         // session/cancel so running background tools stay alive into the follow-up turn.
         this.finishDeferredTurn(active, { type: "complete", terminalizeTools: false });
-      } else {
-        const result = await this.interrupt();
+      } else if (!this.sharedTurns) {
+        const result = await this.interrupt({ userStop: false });
         if (result.retired) {
           // Notify caller that the session closed before failing the replacement prompt.
           this.options.onRetired?.(result.error);
@@ -1002,7 +1556,28 @@ class AcpRuntime {
         throw new Error("ACP session is closed");
       }
     }
-    const prompt = toAcpPrompt(input.prompt);
+    // A vendor turn belongs to another client attached to the same agent session; the agent
+    // queues this prompt behind it anyway. Waiting keeps the user's message after the peer
+    // output and stops peer chunks from being attributed to the foreground turn. A new vendor
+    // turn can open while the previous one closes, so wait for the chain to drain.
+    let wakeParked!: () => void;
+    const parked = new Promise<void>((resolve) => {
+      wakeParked = resolve;
+    });
+    this.parkedAdmission = { cancel: wakeParked };
+    const stopped = () => stopGeneration < this.stopGeneration;
+    try {
+      while (this.vendorTurn) {
+        if (stopped()) break;
+        const open = this.vendorTurn;
+        await Promise.race([open.settled, parked]);
+        if (stopped()) break;
+      }
+    } finally {
+      this.parkedAdmission = null;
+    }
+    if (this.closing) return;
+    const text = promptEchoText(input.prompt);
     this.replayWindow = null;
     const turnId = `acp:${input.prompt.clientMessageId}`;
     this.fallbackChunkIds.clear();
@@ -1012,10 +1587,7 @@ class AcpRuntime {
       item: {
         type: "user_message",
         id: input.prompt.clientMessageId,
-        text: prompt
-          .filter((part) => part.type === "text")
-          .map((part) => part.text)
-          .join("\n"),
+        text,
         clientMessageId: input.prompt.clientMessageId,
       },
     });
@@ -1031,6 +1603,17 @@ class AcpRuntime {
       turnId,
       state: "started",
     });
+    if (stopped()) {
+      // A stop the user asked for: the prompt was admitted but never sent, so it ends the way an
+      // interrupted prompt ends instead of as a failure.
+      this.emit({
+        type: "session.turn",
+        sessionId: this.options.boundarySessionId,
+        turnId,
+        state: "canceled",
+      });
+      return;
+    }
     const activePrompt: ActivePrompt = {
       turnId,
       settled: Promise.resolve(),
@@ -1045,45 +1628,40 @@ class AcpRuntime {
     };
     // The SDK dispatches notifications without awaiting them, so the prompt response can resolve
     // while earlier session updates are still queued. Apply them before the turn ends.
-    const settled = this.call(
-      this.connection.prompt({ sessionId: this.nativeSessionId, prompt }),
-    ).then(
+    const echoText = text;
+    if (echoText && this.connectionPolicy.echoesUserMessages !== false) {
+      this.steerEchoes.set(input.prompt.clientMessageId, echoText);
+    }
+    const releaseResponse = this.promptResponses.register();
+    const settled = this.call(this.connection.prompt(this.promptParams(input.prompt))).then(
       async (response): Promise<void> => {
         await this.drainNotifications();
         activePrompt.wirePromptsInFlight -= 1;
-        if (activePrompt.retired) return undefined;
-        if (response.usage) this.recordTurnUsage(turnId, response.usage);
-        const state = response.stopReason === "cancelled" ? "canceled" : "completed";
-        if (state === "completed") {
-          const turnFailure = this.evaluateTurnEnd(activePrompt, response.stopReason);
-          if (turnFailure) {
-            this.finishPromptTurn(turnId, "failed", turnFailure.error);
-            return undefined;
-          }
-        }
-        if (response.stopReason === "end_turn" && this.shouldDeferTurn(activePrompt)) {
-          await this.settleDeferredPrompt(activePrompt);
-          return undefined;
-        }
-        this.finishPromptTurn(turnId, state);
-        return undefined;
+        return this.settleWirePrompt({ activePrompt, response, turnId, releaseResponse });
       },
       async (error): Promise<void> => {
         await this.drainNotifications();
         activePrompt.wirePromptsInFlight -= 1;
-        if (activePrompt.retired) return undefined;
-        this.finishPromptTurn(turnId, "failed", { message: describeError(error) });
-        return undefined;
+        if (activePrompt.retired) {
+          releaseResponse();
+          return;
+        }
+        this.finishTurnPermissions(turnId);
+        if (this.activePrompt?.turnId === turnId) this.activePrompt = null;
+        this.endLocalTurn(turnId, "failed", { message: describeError(error) });
+        releaseResponse();
       },
     );
     activePrompt.settled = settled;
     this.activePrompt = activePrompt;
     void settled.finally(() => {
+      this.expireSteerEcho(input.prompt.clientMessageId);
       if (this.activePrompt?.turnId === turnId) this.activePrompt = null;
     });
   }
 
-  async interrupt(): Promise<InterruptResult> {
+  // eslint-disable-next-line complexity
+  async interrupt(options: { userStop?: boolean } = {}): Promise<InterruptResult> {
     if (this.activeRetirement) return this.activeRetirement;
     if (this.activeInterrupt) return this.activeInterrupt;
     if (this.pendingRetirement) {
@@ -1111,6 +1689,31 @@ class AcpRuntime {
         await this.close();
         return { retired: true };
       }
+    }
+    // Only a user stop drops prompts admitted before it. Replacing a foreground prompt with a
+    // newly submitted one is not a stop of the prompts queued behind it.
+    if (options.userStop !== false) {
+      this.stopGeneration += 1;
+      this.parkedAdmission?.cancel();
+    }
+    const cancelled = this.vendorTurn;
+    if (cancelled && !this.activePrompt && this.sessionPolicy.stopObservedTurns === false) {
+      this.emit({
+        type: "session.notice",
+        sessionId: this.options.boundarySessionId,
+        notice: {
+          id: "acp-stop-observed-turn",
+          severity: "warning",
+          title: "Cannot stop another client's turn",
+          description: "This attachment cannot stop another client's turn.",
+        },
+      });
+      throw new Error("This attachment cannot stop another client's turn");
+    }
+    // Only an agent that reports peer turns as vendor turns is known to stop the peer turn when
+    // it is cancelled; for any other agent the turn may keep running, so do not end it locally.
+    if (cancelled && !this.activePrompt && this.vendorTurnsAreNeverForeground) {
+      this.scheduleVendorTurnCancel(cancelled.turnId);
     }
     const active = this.activePrompt;
     const deferredTurnId = active?.deferred ? active.turnId : null;
@@ -1262,6 +1865,20 @@ class AcpRuntime {
     return this.closeAndRetire(deferredTurnId, { force: cancelTimedOut, timeoutMs: 1_000 });
   }
 
+  /**
+   * A cancel the agent acknowledges but never reports a terminal for would hold the vendor turn,
+   * and every prompt behind it, forever. End it locally once the grace period passes.
+   */
+  private scheduleVendorTurnCancel(turnId: string): void {
+    if (this.vendorTurnCancelTimer) clearTimeout(this.vendorTurnCancelTimer);
+    this.vendorTurnCancelTimer = setTimeout(() => {
+      this.vendorTurnCancelTimer = null;
+      if (this.vendorTurn?.turnId !== turnId) return;
+      console.warn(`Vendor turn ${turnId} reported no terminal after cancel; ending it locally`);
+      this.endVendorTurn("canceled", { message: "Canceled by Paseo" });
+    }, VENDOR_TURN_CANCEL_GRACE_MS);
+  }
+
   /** Selects the most recent sessions from a bounded scan of the provider's pages. */
   async listSessions({
     cwd,
@@ -1274,6 +1891,7 @@ class AcpRuntime {
   }): Promise<SessionInfo[]> {
     const wanted = Math.min(limit ?? SESSION_SCAN_LIMIT, SESSION_SCAN_LIMIT);
     const sessions: SessionInfo[] = [];
+    const seen = new Set<string>();
     let cursor: string | undefined;
     // ACP does not guarantee that sessions arrive in recency order.
     for (let pages = 0; pages < SESSION_SCAN_LIMIT; pages += 1) {
@@ -1291,6 +1909,11 @@ class AcpRuntime {
       if (!page) break;
       sessions.push(...page.sessions.slice(0, SESSION_SCAN_LIMIT - sessions.length));
       cursor = page.nextCursor ?? undefined;
+      if (cursor !== undefined) {
+        // An agent that repeats a cursor would otherwise page forever.
+        if (seen.has(cursor)) break;
+        seen.add(cursor);
+      }
       if (!cursor || sessions.length === SESSION_SCAN_LIMIT) break;
     }
     return sessions.sort((a, b) => sessionUpdatedAt(b) - sessionUpdatedAt(a)).slice(0, wanted);
@@ -1429,6 +2052,58 @@ class AcpRuntime {
     this.emitConfigSnapshot(committedConfig);
   }
 
+  /** Ends an open vendor turn before the boundary connection stops delivering events. */
+  closeVendorTurn(): void {
+    this.endVendorTurn("canceled", { message: "Session closed by Paseo" });
+    this.clearOutstandingSteers();
+  }
+
+  /**
+   * Leave the shared agent session without closing it. The agent keeps any inserted work running;
+   * Paseo settles its own waits and drops the attachment. This is deliberately not `session/close`,
+   * which owns the agent-side session and can terminate the work another client owns.
+   */
+  async detach(): Promise<void> {
+    if (this.sessionPolicy.detach !== true) {
+      throw new Error("This agent session does not support detach");
+    }
+    if (!this.detached) {
+      this.detachPromise ??= this.call(
+        this.connection.extMethod("_jcode/detach", { sessionId: this.nativeSessionId }),
+      )
+        .then(() => {
+          this.detached = true;
+          this.settleDetached();
+          return undefined;
+        })
+        .finally(() => {
+          this.detachPromise = null;
+        });
+      await this.detachPromise;
+    }
+    await this.close();
+  }
+
+  /** Settle everything Paseo waits on without publishing a global idle or a failed turn. */
+  private settleDetached(): void {
+    this.promptResponses.flush();
+    this.clearOutstandingSteers();
+    this.endVendorTurn("canceled", { message: "Session detached by Paseo" });
+    if (this.activePrompt) {
+      this.endLocalTurn(this.activePrompt.turnId, "canceled", {
+        message: "Session detached by Paseo",
+      });
+      this.activePrompt = null;
+    }
+    this.updateSlots.flush();
+    for (const permission of this.permissions.values()) {
+      permission.resolve({ outcome: { outcome: "cancelled" }, action: "cancel" });
+    }
+    this.permissions.clear();
+    this.commandWaiter?.();
+    this.commandWaiter = null;
+  }
+
   async closeSession(): Promise<void> {
     if (this.cancelPendingPermissions()) {
       // Let the ACP SDK flush the cancel response on the wire before closing the session/stream.
@@ -1493,10 +2168,15 @@ class AcpRuntime {
   }
 
   private async applyInitialConfig(config: ProviderSessionConfig): Promise<void> {
+    // A shared turn may already have the requested configuration. Apply mutations in agent's
+    // option order, checking effective values after each mutation because one can reset another.
     const requested: AcpConfigChange[] = [];
     if (config.model) requested.push({ target: "model", value: config.model });
     const autoAcceptMode = this.options.options.acpOptions?.autoAcceptMode;
-    const { settings, legacyAutoAccept } = this.withoutLegacyAutoAccept(config.settings);
+    // Without an unattended mode, auto_accept is the fork's local setting, not a legacy toggle.
+    const { settings, legacyAutoAccept } = autoAcceptMode
+      ? this.withoutLegacyAutoAccept(config.settings)
+      : { settings: config.settings, legacyAutoAccept: false };
     // The toggle stays saved after a mode is chosen here, so it counts only while the saved mode
     // is one the generic adapter wrote.
     const mode =
@@ -1510,7 +2190,25 @@ class AcpRuntime {
     for (const [id, value] of Object.entries(settings)) {
       requested.push({ target: "setting", id, value });
     }
-    for (const change of this.inAgentOrder(requested)) await this.applyConfigChange(change);
+    for (const change of this.inAgentOrder(requested)) {
+      if (this.isEffectiveConfig(change)) continue;
+      await this.applyConfigChange(change);
+    }
+  }
+
+  /** Whether the agent already reports this value, so applying it again would be a no-op. */
+  private isEffectiveConfig(change: AcpConfigChange): boolean {
+    const current = toProviderConfigState(this.modes, this.configOptions);
+    switch (change.target) {
+      case "model":
+        return change.value === current.model;
+      case "mode":
+        return change.value === current.mode;
+      case "thinking":
+        return change.value === current.thinkingOption;
+      case "setting":
+        return change.value === configValues(this.configOptions)[change.id];
+    }
   }
 
   private offersMode(mode: string | undefined): boolean {
@@ -1552,6 +2250,13 @@ class AcpRuntime {
   }
 
   private async applyConfigChange(change: AcpConfigChange): Promise<void> {
+    if (change.target === "setting" && change.id === "auto_accept") {
+      if (this.activePrompt || this.permissions.size > 0) {
+        throw new Error("Finish or stop the current turn before switching auto-accept.");
+      }
+      this.autoAccept = !this.hasToolPolicy && change.value === true;
+      return;
+    }
     const autoAcceptMode = this.options.options.acpOptions?.autoAcceptMode;
     if (
       change.target === "mode" &&
@@ -1658,6 +2363,13 @@ class AcpRuntime {
   }
 
   private emitConfigSnapshot(config: ProviderConfigState): void {
+    config = {
+      ...config,
+      settings: [
+        ...(config.settings ?? []).filter((setting) => setting.id !== "auto_accept"),
+        { type: "toggle", id: "auto_accept", label: "Auto-accept", value: this.autoAccept },
+      ],
+    };
     const autoAcceptMode = this.options.options.acpOptions?.autoAcceptMode;
     if (autoAcceptMode) {
       if (this.nativeModeId() !== autoAcceptMode.nativeMode) this.autoAccept = false;
@@ -1718,7 +2430,9 @@ class AcpRuntime {
     if (
       this.autoAccept &&
       request.sessionId === this.nativeSessionId &&
-      this.nativeModeId() === this.options.options.acpOptions?.autoAcceptMode?.nativeMode
+      !this.hasToolPolicy &&
+      (!this.options.options.acpOptions?.autoAcceptMode ||
+        this.nativeModeId() === this.options.options.acpOptions.autoAcceptMode.nativeMode)
     ) {
       const allowOptions = request.options.filter((option) => option.kind.startsWith("allow"));
       const allowOnce = allowOptions.find((option) => option.kind === "allow_once");
@@ -1833,15 +2547,45 @@ class AcpRuntime {
   }
 
   private sessionUpdate(notification: SessionNotification, wireSeq: number): void {
+    // The attachment has been left. Late updates belong to work the agent kept running for
+    // another client and must not be rendered here.
+    if (this.detached) return;
     if (notification.sessionId !== this.nativeSessionId) return;
     if (this.replayWindow && isReplayHistoryUpdate(notification.update)) {
       this.lastLoadHistoryAt = performance.now();
     }
-    if (this.replayWindow === "skip") {
+    if (this.replayWindow === "skip" && !this.vendorTurn) {
       if (isSessionStateUpdate(notification.update)) {
         this.reduceStateUpdate(notification.update, wireSeq);
       }
       return;
+    }
+    if (
+      !this.replayWindow &&
+      !this.activePrompt &&
+      !this.vendorTurn &&
+      [
+        "agent_message_chunk",
+        "agent_thought_chunk",
+        "user_message_chunk",
+        "tool_call",
+        "tool_call_update",
+        "plan",
+      ].includes(notification.update.sessionUpdate)
+    ) {
+      const next = this.outstandingSteers.entries().next().value;
+      if (next) {
+        const [clientMessageId, steer] = next;
+        const turnId = `acp:${clientMessageId}`;
+        this.activePrompt = newActivePrompt(turnId, steer.settled);
+        this.fallbackChunkIds.clear();
+        this.emit({
+          type: "session.turn",
+          sessionId: this.options.boundarySessionId,
+          turnId,
+          state: "started",
+        });
+      }
     }
     if (
       this.replayWindow === "replay" &&
@@ -1854,13 +2598,14 @@ class AcpRuntime {
   }
 
   private reduceUpdate(update: SessionUpdate, wireSeq: number): void {
+    if (update.sessionUpdate !== "user_message_chunk") this.flushBufferedUserChunk();
     if (
       update.sessionUpdate === "agent_message_chunk" ||
       update.sessionUpdate === "agent_thought_chunk" ||
       update.sessionUpdate === "user_message_chunk"
     ) {
       if (update.sessionUpdate === "user_message_chunk") {
-        this.fallbackChunkIds.clear();
+        this.reduceLiveUserChunk(update);
         return;
       }
       // A chunk of one kind ends every other kind's open item, whatever its
@@ -1902,6 +2647,58 @@ class AcpRuntime {
       this.recordLastAssistantMessage(undefined);
     }
     this.reduceStateUpdate(update, wireSeq);
+  }
+
+  private reduceLiveUserChunk(
+    update: Extract<SessionUpdate, { sessionUpdate: "user_message_chunk" }>,
+  ): void {
+    if (this.steerEchoes.size > 0) this.reconcileSteerEcho(update);
+    else this.reduceUserMessageChunk(update);
+  }
+
+  private reconcileSteerEcho(
+    update: Extract<SessionUpdate, { sessionUpdate: "user_message_chunk" }>,
+  ): void {
+    if (update.content.type !== "text") {
+      this.flushBufferedUserChunk();
+      this.reduceUserMessageChunk(update);
+      return;
+    }
+    if (this.bufferedUserChunk && this.bufferedUserChunk.messageId !== update.messageId) {
+      this.flushBufferedUserChunk();
+    }
+    const previous = this.bufferedUserChunk;
+    const text =
+      (previous?.content.type === "text" ? previous.content.text : "") + update.content.text;
+    this.bufferedUserChunk = { ...update, content: { type: "text", text } };
+    // ACP native IDs need not equal our local submission IDs. Generic providers
+    // offer no origin correlation, so retain text matching for their own echoes.
+    const echoes = [...this.steerEchoes];
+    const exact = echoes.find(([, echo]) => echo === text);
+    if (exact) {
+      this.fallbackChunkIds.clear();
+      this.steerEchoes.delete(exact[0]);
+      this.bufferedUserChunk = null;
+    } else if (!echoes.some(([, echo]) => echo.startsWith(text))) {
+      this.flushBufferedUserChunk();
+    }
+  }
+
+  private flushBufferedUserChunk(): void {
+    const chunk = this.bufferedUserChunk;
+    this.bufferedUserChunk = null;
+    if (chunk) this.reduceUserMessageChunk(chunk);
+  }
+
+  private expireSteerEcho(clientMessageId: string): void {
+    this.steerEchoes.delete(clientMessageId);
+    const content = this.bufferedUserChunk?.content;
+    if (
+      content?.type === "text" &&
+      ![...this.steerEchoes.values()].some((echo) => echo.startsWith(content.text))
+    ) {
+      this.flushBufferedUserChunk();
+    }
   }
 
   // Historical user messages arrive only as replayed chunks; a live prompt
@@ -1964,19 +2761,16 @@ class AcpRuntime {
       return;
     }
     if (update.sessionUpdate === "available_commands_update") {
-      const context = { sessionId: this.options.boundarySessionId };
-      const commands = update.availableCommands.map((command) => {
-        let entry: ProviderCommand = {
-          name: command.name,
-          description: command.description,
-          argumentHint: command.input?.hint,
-        };
-        for (const transformer of this.transformers) {
-          entry = transformer.command?.(entry, context) ?? entry;
-        }
-        return entry;
+      const commands = update.availableCommands.map((command) => ({
+        name: command.name,
+        description: command.description,
+        argumentHint: command.input?.hint,
+      }));
+      this.emit({
+        type: "session.commands",
+        sessionId: this.options.boundarySessionId,
+        commands: this.classifyCommands(commands),
       });
-      this.emit({ type: "session.commands", sessionId: this.options.boundarySessionId, commands });
       this.receivedInitialCommands = true;
       this.commandWaiter?.();
       return;
@@ -2007,6 +2801,7 @@ class AcpRuntime {
       this.emit({
         type: "session.usage",
         sessionId: this.options.boundarySessionId,
+        turnId: this.vendorTurn?.turnId ?? this.activePrompt?.turnId,
         usage: this.lastUsage,
       });
       this.noteDeferredUsageUpdate(wireSeq);
@@ -2132,15 +2927,38 @@ class AcpRuntime {
     return this.options.options.acpOptions?.includeToolCall?.(snapshot) ?? true;
   }
 
-  private vendorNotification(method: string, params: unknown): void {
+  /**
+   * Resolves once the notification's deferred updates are applied. The inbound stream awaits it,
+   * so no later wire message reaches the SDK while this notification waits for earlier updates.
+   */
+  private vendorNotification(method: string, params: unknown): Promise<void> {
     const notification = { method, params: jsonValue(params) };
     const context = { sessionId: this.options.boundarySessionId };
+    const deferred: AcpVendorUpdate[] = [];
     for (const transformer of this.transformers) {
       const transformed = transformer.notification?.(notification, context);
       if (!transformed) continue;
       const updates = Array.isArray(transformed) ? transformed : [transformed];
-      for (const update of updates) this.emitVendorUpdate(update);
+      for (const update of updates) {
+        // Configuration transactions read the transformer's config synchronously.
+        if (update.type === "config") this.emitVendorUpdate(update);
+        else deferred.push(update);
+      }
     }
+    if (deferred.length === 0) return Promise.resolve();
+    // The SDK may have read a session/update from the stream without dispatching it yet, so
+    // join the lane only once every update that arrived before this notification is applied.
+    return this.updateSlots
+      .settled()
+      .then(() => {
+        if (this.closing || this.processFailed) return undefined;
+        return this.enqueueNotification(() => {
+          for (const update of deferred) this.emitVendorUpdate(update);
+        });
+      })
+      .catch((error: unknown) => {
+        console.error("Error applying ACP vendor notification", error);
+      });
   }
 
   private emitVendorUpdate(update: AcpVendorUpdate): void {
@@ -2148,7 +2966,7 @@ class AcpRuntime {
       this.emit({
         type: "session.commands",
         sessionId: this.options.boundarySessionId,
-        commands: [...update.commands],
+        commands: this.classifyCommands(update.commands),
       });
     } else if (update.type === "config") {
       if (this.configTransaction) this.stagedTransformerConfig = update.config;
@@ -2163,6 +2981,8 @@ class AcpRuntime {
         sessionId: this.options.boundarySessionId,
         item: update.item,
       });
+    } else if (update.type === "turn") {
+      this.reduceVendorTurn(update);
     } else {
       this.emit({
         type: "session.notice",
@@ -2172,16 +2992,98 @@ class AcpRuntime {
     }
   }
 
-  private call<Value>(operation: Promise<Value>): Promise<Value> {
-    if (this.connection.signal.aborted) {
-      return Promise.reject(this.transportClosedError("ACP transport is closed"));
+  private reduceVendorTurn(update: Extract<AcpVendorUpdate, { type: "turn" }>): void {
+    const turnId = `acp-vendor:${update.turnId}`;
+    if (update.state === "started") {
+      // A correlated prompt already owns this execution. Opening a second bracket would show the
+      // same work twice and end it with a second terminal.
+      if (
+        this.connectionPolicy.turnCorrelation === true &&
+        (this.localTurnIds.has(update.turnId) || this.settledSharedTurns.has(update.turnId))
+      ) {
+        console.debug(`Ignoring vendor turn ${turnId}: its shared turn is already settled`);
+        return;
+      }
+      // A turn boundary ends the previous turn's open chunk, and a peer turn without user
+      // content would otherwise append its first chunk to the last replayed message.
+      this.fallbackChunkIds.clear();
+      // Unless the provider says every vendor turn is a peer turn, the agent should not report
+      // Paseo's own prompt as one.
+      if (this.activePrompt && !this.vendorTurnsAreNeverForeground) {
+        console.debug(`Ignoring vendor turn ${turnId}: a foreground prompt is active`);
+        return;
+      }
+      // The foreground prompt already published a start for this execution. Adopt the vendor
+      // bracket as an alias of that local id instead of publishing a second started lifecycle.
+      if (
+        this.activePrompt &&
+        this.vendorTurnsAreNeverForeground &&
+        this.connectionPolicy.turnCorrelation === true
+      ) {
+        this.openVendorTurn(this.activePrompt.turnId, update.turnId, false);
+        return;
+      }
+      this.openVendorTurn(turnId, update.turnId, true);
+      return;
     }
-    return Promise.race([
-      operation,
-      this.connection.closed.then(() => {
-        throw this.transportClosedError("ACP transport closed unexpectedly");
-      }),
-    ]);
+    if (this.vendorTurn?.remoteTurnId !== update.turnId) {
+      console.debug(`Ignoring vendor turn ${turnId} ${update.state}: no matching open turn`);
+      return;
+    }
+    // A correlated prompt response may have settled this execution already.
+    const duplicate =
+      this.connectionPolicy.turnCorrelation === true && this.settledSharedTurns.has(update.turnId);
+    this.endVendorTurn(update.state, update.error, { emitTerminal: !duplicate });
+    if (!duplicate) this.remember(this.settledSharedTurns, update.turnId);
+  }
+
+  private endVendorTurn(
+    state: "completed" | "failed" | "canceled",
+    error?: ProviderError,
+    options: { emitTerminal?: boolean } = {},
+  ): void {
+    const open = this.vendorTurn;
+    if (!open) return;
+    this.flushBufferedUserChunk();
+    this.steerEchoes.clear();
+    this.vendorTurn = null;
+    if (this.vendorTurnCancelTimer) {
+      clearTimeout(this.vendorTurnCancelTimer);
+      this.vendorTurnCancelTimer = null;
+    }
+    if (options.emitTerminal !== false) this.endLocalTurn(open.turnId, state, error);
+    open.resolve();
+  }
+
+  private openVendorTurn(turnId: string, remoteTurnId: string, emitStart: boolean): void {
+    if (this.vendorTurn) {
+      const previous = this.vendorTurn.turnId;
+      this.endVendorTurn("completed");
+      console.warn(`Vendor turn acp-vendor:${remoteTurnId} started while ${previous} was open`);
+    }
+    let resolve!: () => void;
+    const settled = new Promise<void>((next) => {
+      resolve = next;
+    });
+    this.vendorTurn = { turnId, remoteTurnId, settled, resolve };
+    if (emitStart) {
+      this.emit({
+        type: "session.turn",
+        sessionId: this.options.boundarySessionId,
+        turnId,
+        state: "started",
+      });
+    }
+  }
+
+  private call<Value>(operation: Promise<Value>): Promise<Value> {
+    const closed = this.transportFailure.then(() => {
+      throw this.transportClosedError("ACP transport closed unexpectedly");
+    });
+    return Promise.race([operation, closed]).catch(async (error) => {
+      if (this.connection.signal.aborted) await this.transportFailure;
+      throw error;
+    });
   }
 
   private transportClosedError(fallback: string): Error {
@@ -2214,6 +3116,7 @@ class AcpRuntime {
     if (this.closing || this.processFailed) return;
     this.processFailed = true;
     this.processFailureMessage = message;
+    this.endVendorTurn("failed", { message: "ACP transport closed" });
     const wasIdle = !this.hadWorkAtTransportClose && !this.hasPendingWork();
     // A clean close lets the host reopen the session on the next prompt.
     if (
@@ -2224,13 +3127,24 @@ class AcpRuntime {
     ) {
       return;
     }
+    if (this.nativeSessionId) {
+      this.emit({
+        type: "session.runtime_failed",
+        sessionId: this.options.boundarySessionId,
+        error: { message },
+      });
+    }
     this.settlePendingWork(message);
-    if (!this.nativeSessionId) return;
-    this.emit({
-      type: "session.runtime_failed",
-      sessionId: this.options.boundarySessionId,
-      error: { message },
-    });
+  }
+
+  private emitPendingWork(pending: boolean): void {
+    this.emit({ type: "session.pending_work", sessionId: this.options.boundarySessionId, pending });
+  }
+
+  private clearOutstandingSteers(): void {
+    const wasPending = this.outstandingSteers.size > 0;
+    this.outstandingSteers.clear();
+    if (wasPending) this.emitPendingWork(false);
   }
 
   private hasPendingWork(): boolean {
@@ -2252,6 +3166,15 @@ class AcpRuntime {
 
   private settlePendingWork(failureMessage?: string): void {
     this.cancelPendingPermissions();
+    this.promptResponses.flush();
+    this.clearOutstandingSteers();
+    // A user-initiated close leaves the peer turn running on the agent's side, so it was
+    // canceled rather than failed; only a broken transport fails it.
+    this.endVendorTurn(
+      this.closing ? "canceled" : "failed",
+      this.closing ? { message: "Session closed by Paseo" } : { message: "ACP transport closed" },
+    );
+    this.updateSlots.flush();
     if (this.activePrompt?.deferred) {
       this.finishDeferredTurn(
         this.activePrompt,
@@ -2384,10 +3307,10 @@ class AcpRuntime {
     });
     if (this.closing || this.activeRetirement) return;
     if (outcome.type === "fail") {
-      this.finishPromptTurn(active.turnId, "failed", outcome.error);
+      this.endLocalTurn(active.turnId, "failed", outcome.error);
       return;
     }
-    this.finishPromptTurn(
+    this.endLocalTurn(
       active.turnId,
       outcome.type === "cancel" ? "canceled" : "completed",
       undefined,
@@ -2450,9 +3373,13 @@ class AcpRuntime {
     }
     if (
       isOpenQualifying ||
+      // A `keepsTurnOpen` predicate decides for itself what still holds the turn. Without one,
+      // every qualifying tool holds it, so a tool that completes is finished work and must not
+      // revive a reply that already settled on its usage.
       (!isOpen &&
         this.toolKeepsTurnOpen(snapshot) &&
-        active.replyState === "settled_with_open_tools")
+        active.replyState === "settled_with_open_tools" &&
+        this.options.options.acpOptions?.deferTurnOnRunningTools?.keepsTurnOpen !== undefined)
     ) {
       active.replyState = "idle";
     }
@@ -2721,31 +3648,224 @@ function isSessionStateUpdate(update: SessionUpdate): boolean {
 
 function routeIncomingMessages(
   stream: Stream,
-  receiveVendor: (method: string, params: unknown) => void,
+  receiveVendor: (method: string, params: unknown) => Promise<void>,
+  updateSlots: UpdateSlots,
+  promptResponses: PromptResponseOrder,
   observeWire: (message: unknown) => void,
 ): Stream {
   const clientMethods = new Set<string>(Object.values(CLIENT_METHODS));
+  const writer = stream.writable.getWriter();
   return {
-    writable: stream.writable,
+    writable: new WritableStream({
+      write(message) {
+        if ("method" in message && message.method === "session/prompt" && "id" in message) {
+          promptResponses.sent(message.id);
+        }
+        return writer.write(message);
+      },
+      close: () => writer.close(),
+      abort: (reason) => writer.abort(reason),
+    }),
     readable: stream.readable.pipeThrough(
       new TransformStream({
-        transform(message, controller) {
-          if ("method" in message && !("id" in message) && !clientMethods.has(message.method)) {
-            // The SDK dispatches extensions asynchronously and can resolve a later response first.
-            // Run synchronous vendor transforms in wire order, inside the configuration transaction.
-            try {
-              receiveVendor(message.method, message.params);
-            } catch (error) {
-              console.error("Error handling ACP vendor notification", error);
+        async transform(message, controller) {
+          if ("method" in message && !("id" in message)) {
+            if (!clientMethods.has(message.method)) {
+              // The SDK dispatches extensions asynchronously and can resolve a later response first.
+              // Run synchronous vendor transforms in wire order, inside the configuration transaction.
+              // Awaiting holds every later message back until this one's updates are applied, so a
+              // session/update that follows it on the wire cannot reach the lane ahead of it.
+              try {
+                await receiveVendor(message.method, message.params);
+              } catch (error) {
+                console.error("Error handling ACP vendor notification", error);
+              }
+              return;
             }
-          } else {
-            observeWire(message);
-            controller.enqueue(message);
+            // Reserve the update's place before it can reach the client, so a vendor notification
+            // that follows it on the wire can wait for it to be applied.
+            if (message.method === CLIENT_METHODS.session_update) {
+              updateSlots.admit(message.params);
+            }
           }
+          observeWire(message);
+          if (!("method" in message) && "id" in message) {
+            const boundary = promptResponses.response(message.id);
+            if (boundary) {
+              await updateSlots.settled();
+              controller.enqueue(message);
+              await boundary;
+              return;
+            }
+          }
+          controller.enqueue(message);
         },
       }),
     ),
   };
+}
+
+class PromptResponseOrder {
+  private readonly pending: Array<{ done: Promise<void>; release(): void }> = [];
+  private readonly sentRequests = new Map<
+    string | number,
+    { done: Promise<void>; release(): void }
+  >();
+
+  register(): () => void {
+    let resolve!: () => void;
+    const done = new Promise<void>((next) => {
+      resolve = next;
+    });
+    const entry = {
+      done,
+      release: () => {
+        const index = this.pending.indexOf(entry);
+        if (index !== -1) this.pending.splice(index, 1);
+        for (const [id, sent] of this.sentRequests) {
+          if (sent === entry) this.sentRequests.delete(id);
+        }
+        resolve();
+      },
+    };
+    this.pending.push(entry);
+    return entry.release;
+  }
+
+  sent(id: string | number | null): void {
+    const entry = this.pending.shift();
+    if (entry && id !== null) this.sentRequests.set(id, entry);
+  }
+
+  response(id: string | number | null): Promise<void> | undefined {
+    if (id === null) return undefined;
+    const entry = this.sentRequests.get(id);
+    this.sentRequests.delete(id);
+    return entry?.done;
+  }
+
+  flush(): void {
+    for (const entry of this.pending.splice(0)) entry.release();
+    for (const entry of this.sentRequests.values()) entry.release();
+    this.sentRequests.clear();
+  }
+}
+
+/**
+ * Bound on how long a vendor update waits for the `session/update`s that preceded it on the wire.
+ * The SDK dispatches a notification in the same read iteration that reads it, so a slot is
+ * normally claimed within microtasks; one still unclaimed this long belongs to an update the SDK
+ * dropped for failing validation. The value only bounds a pathological stall, so it sits far above
+ * any real dispatch delay and far below a user noticing.
+ */
+const SLOT_SETTLE_TIMEOUT_MS = 250;
+
+/**
+ * One slot per inbound session/update, in wire order. The SDK dispatches notifications in
+ * arrival order, but it can read an update from the stream before dispatching the one before it,
+ * so a vendor notification that follows an update on the wire must wait for that update's slot.
+ *
+ * The SDK validates a notification before it reaches the client and drops it when validation
+ * fails, so a delivery is paired with its slot by containment rather than by delivery count: the
+ * validated notification is built from the raw params by stripping unknown keys and filling
+ * defaults, so every value it carries is already present in the payload the slot recorded.
+ */
+interface UpdateSlot {
+  promise: Promise<void>;
+  raw: unknown;
+  resolve(): void;
+  /** A waiter already gave up on this slot; later waiters skip it. */
+  expired: boolean;
+}
+
+class UpdateSlots {
+  private readonly open: UpdateSlot[] = [];
+  admit(raw: unknown): void {
+    let resolve!: () => void;
+    const promise = new Promise<void>((next) => {
+      resolve = next;
+    });
+    this.open.push({ promise, raw, resolve, expired: false });
+  }
+
+  /** Called after the delivered update has been applied. */
+  settleDelivered(notification: SessionNotification): void {
+    const delivered = this.open.findIndex((slot) => containsUpdate(slot.raw, notification));
+    // Resolve the delivered slot and every slot before it: those were dropped by validation, so
+    // they will never be delivered and cannot hold the vendor lane.
+    //
+    // When nothing matches, release the oldest slot instead. The SDK can replace a field it
+    // could not parse (`defaultOnError`), which makes containment miss the real slot; falling
+    // back keeps the lane moving at the cost of possibly releasing a vendor update before the
+    // update it was waiting on. A stall is the worse failure, and the wait is bounded anyway.
+    this.settleThrough(delivered === -1 ? 0 : delivered);
+  }
+
+  /**
+   * Resolves once every update admitted so far has been applied, or after
+   * `SLOT_SETTLE_TIMEOUT_MS`. A slot the SDK never claims belongs to an update it dropped for
+   * failing validation, and nothing else will ever report it; without the bound, a vendor
+   * terminal would wait forever and every later prompt would wait behind that vendor turn.
+   *
+   * When the bound fires, the slots it covered expire, so the next waiter does not pay the bound
+   * again for the same dropped update. Expired slots stay open: a late delivery still pairs with
+   * its own slot by containment instead of falling back to the oldest open one.
+   */
+  settled(): Promise<void> {
+    const last = this.open.findLast((slot) => !slot.expired);
+    if (!last) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        for (const slot of this.open) {
+          slot.expired = true;
+          if (slot === last) break;
+        }
+        finish();
+      }, SLOT_SETTLE_TIMEOUT_MS);
+      void last.promise.then(() => {
+        clearTimeout(timer);
+        finish();
+        return undefined;
+      });
+    });
+  }
+
+  /** Nothing will be dispatched again: release every waiter. */
+  flush(): void {
+    while (this.open.length > 0) this.open.shift()!.resolve();
+  }
+
+  private settleThrough(index: number): void {
+    for (let settled = 0; settled <= index; settled += 1) this.open.shift()?.resolve();
+  }
+}
+
+/**
+ * True when `validated` can be the SDK's parsed form of `raw`: zod strips keys it does not know
+ * and fills defaults, so every value the validated object carries must already be in the raw
+ * payload. A missing key is accepted only for a value zod could have filled in (`undefined`, or
+ * an empty array for the collection defaults).
+ */
+function containsUpdate(raw: unknown, validated: unknown): boolean {
+  if (validated === undefined) return true;
+  if (Array.isArray(validated)) {
+    if (!Array.isArray(raw)) return validated.length === 0;
+    return validated.every((value, index) => containsUpdate(raw[index], value));
+  }
+  if (validated !== null && typeof validated === "object") {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return false;
+    const source = raw as Record<string, unknown>;
+    return Object.entries(validated).every(([key, value]) =>
+      key in source ? containsUpdate(source[key], value) : value === undefined,
+    );
+  }
+  return Object.is(raw, validated);
 }
 
 function selectPermissionOption(
@@ -2878,13 +3998,39 @@ function toAcpPrompt(
   prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
 ): ContentBlock[] {
   if (prompt.input.type === "command") {
+    // An explicit skill selection is the command. Sending the slash form as well would reach
+    // jcode as literal prompt text, because explicit metadata suppresses textual recognition.
+    if (prompt.skill !== undefined) {
+      // Clearing with no text is a selection-only action; the recorded wire shape is no content.
+      if (prompt.skill === null && prompt.input.arguments === "") return [];
+      return [{ type: "text", text: prompt.input.arguments }];
+    }
     const suffix = prompt.input.arguments ? ` ${prompt.input.arguments}` : "";
     return [{ type: "text", text: `/${prompt.input.name}${suffix}` }];
+  }
+  if (
+    prompt.skill === null &&
+    prompt.input.content.every((content) => content.type === "text" && content.text === "")
+  ) {
+    return [];
   }
   return prompt.input.content.map((content) => {
     if (content.type === "text" || content.type === "image") return content;
     return { type: "text", text: JSON.stringify(content) };
   });
+}
+
+/** The user message Paseo shows. It is the submitted slash form even when the wire omits it. */
+function promptEchoText(
+  prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
+): string {
+  if (prompt.input.type === "command") {
+    const suffix = prompt.input.arguments ? ` ${prompt.input.arguments}` : "";
+    return `/${prompt.input.name}${suffix}`;
+  }
+  return prompt.input.content
+    .map((content) => (content.type === "text" ? content.text : ""))
+    .join("\n");
 }
 
 function nativePersistence(sessionId: string): ProviderPersistence {

@@ -4,8 +4,8 @@ import {
   type WorkspaceFileLocation,
   type OpenFileDisposition,
 } from "@/workspace/file-open";
-import { resolveFilePreviewReadTarget } from "@/file-explorer/preview-target";
 import { isAbsolutePath } from "@/utils/path";
+import { resolveFilePreviewReadTarget } from "@/file-explorer/preview-target";
 import { resolveMissingNestedRelativeFile, type GetDirectorySuggestions } from "./resolver";
 
 interface PathOpenInput {
@@ -62,6 +62,7 @@ export type InlinePathDestination =
 export async function resolveInlinePathDestination(input: {
   target: InlinePathTarget;
   workspaceRoot: string;
+  sourceCwd?: string;
   client: {
     listDirectory(root: string, path: string): Promise<unknown>;
     getDirectorySuggestions: GetDirectorySuggestions;
@@ -69,8 +70,9 @@ export async function resolveInlinePathDestination(input: {
   resolveRelativeFiles?: boolean;
 }): Promise<InlinePathDestination | null> {
   const { target, workspaceRoot, client } = input;
-  const normalized = normalizeInlinePathTarget(target.path, workspaceRoot);
-  if (!normalized) return null;
+  const normalizeOptions = { sourceCwd: input.sourceCwd ?? workspaceRoot, workspaceRoot };
+  const normalized = normalizeInlinePathTarget(target.path, normalizeOptions);
+  if (!normalized || "error" in normalized) return null;
   const destination = await resolveInlinePathOpen({
     ...normalized,
     lineStart: target.lineStart,
@@ -89,8 +91,8 @@ export async function resolveInlinePathDestination(input: {
           getDirectorySuggestions: client.getDirectorySuggestions.bind(client),
         })
       : target;
-  const resolved = normalizeInlinePathTarget(resolvedTarget.path, workspaceRoot);
-  if (!resolved?.file) return null;
+  const resolved = normalizeInlinePathTarget(resolvedTarget.path, normalizeOptions);
+  if (!resolved || "error" in resolved || !resolved.file) return null;
   const location = normalizeWorkspaceFileLocation({
     path: resolved.file,
     lineStart: resolvedTarget.lineStart,
@@ -101,10 +103,9 @@ export async function resolveInlinePathDestination(input: {
 
 export function createInlinePathOpener(input: {
   workspaceRoot: string;
-  client: {
-    listDirectory(root: string, path: string): Promise<unknown>;
-    getDirectorySuggestions: GetDirectorySuggestions;
-  } | null;
+  sourceCwd?: string;
+  onError?: (error: "pathUnavailable" | "outsideWorkspaceDirectory" | null) => void;
+  client: (PathOpenInput["client"] & { getDirectorySuggestions?: GetDirectorySuggestions }) | null;
   resolveRelativeFiles?: boolean;
   openFile: (location: WorkspaceFileLocation, disposition: OpenFileDisposition) => void;
   openDirectory: (path: string) => void;
@@ -114,19 +115,49 @@ export function createInlinePathOpener(input: {
   return {
     async open(target: InlinePathTarget, disposition: OpenFileDisposition) {
       const ownGeneration = ++generation;
-      const destination = await resolveInlinePathDestination({
-        target,
+      const normalizeOptions = {
+        sourceCwd: input.sourceCwd ?? input.workspaceRoot,
+        workspaceRoot: input.workspaceRoot,
+      };
+      const normalized = normalizeInlinePathTarget(target.path, normalizeOptions);
+      if (!normalized) {
+        input.onError?.("pathUnavailable");
+        return;
+      }
+      if ("error" in normalized) {
+        input.onError?.(normalized.error);
+        return;
+      }
+      input.onError?.(null);
+      const destination = await resolveInlinePathOpen({
+        ...normalized,
+        lineStart: target.lineStart,
         workspaceRoot: input.workspaceRoot,
         client: input.client,
-        resolveRelativeFiles: input.resolveRelativeFiles,
       });
-      if (!destination || ownGeneration !== generation) return;
+      if (ownGeneration !== generation) return;
       if (destination.kind === "directory") {
-        input.openDirectory(destination.path);
+        input.openDirectory(destination.directoryPath);
       } else if (destination.kind === "outsideDirectory") {
-        input.openOutsideDirectory(destination.path);
-      } else {
-        input.openFile(destination.location, disposition);
+        input.openOutsideDirectory(destination.directoryPath);
+      } else if (normalized.file) {
+        const resolvedTarget =
+          input.resolveRelativeFiles && input.client?.getDirectorySuggestions
+            ? await resolveMissingNestedRelativeFile({
+                target,
+                workspaceRoot: input.workspaceRoot,
+                getDirectorySuggestions: input.client.getDirectorySuggestions.bind(input.client),
+              })
+            : target;
+        if (ownGeneration !== generation) return;
+        const resolved = normalizeInlinePathTarget(resolvedTarget.path, normalizeOptions);
+        if (!resolved || "error" in resolved || !resolved.file) return;
+        const location = normalizeWorkspaceFileLocation({
+          path: resolved.file,
+          lineStart: resolvedTarget.lineStart,
+          lineEnd: resolvedTarget.lineEnd,
+        });
+        if (location) input.openFile(location, disposition);
       }
     },
     cancel() {

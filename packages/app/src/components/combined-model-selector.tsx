@@ -13,6 +13,7 @@ import {
 } from "@/components/adaptive-modal-sheet";
 import { ModelProviderGlyph, useSelectedModelLabels } from "@/components/model-browser";
 import { DesktopModelPicker, type ModelPickerActions } from "@/components/model-browser-panes";
+import { resolveProviderIconId } from "@/provider-selection/provider-selection";
 import {
   getSheetSearchFooterStyle,
   MobileModelPageView,
@@ -155,6 +156,7 @@ function DesktopCombinedModelSelector({
         disabled={disabled}
         onPress={handleTriggerPress}
         labels={labels}
+        providers={providers}
         selectedProvider={selectedProvider}
         serverId={serverId}
         renderTrigger={renderTrigger}
@@ -306,6 +308,7 @@ function CompactCombinedModelSelector({
         disabled={disabled}
         onPress={handleTriggerPress}
         labels={labels}
+        providers={providers}
         selectedProvider={selectedProvider}
         serverId={serverId}
         renderTrigger={renderTrigger}
@@ -403,6 +406,7 @@ function ModelSelectorTrigger({
   disabled,
   onPress,
   labels,
+  providers,
   selectedProvider,
   serverId,
   renderTrigger,
@@ -414,6 +418,7 @@ function ModelSelectorTrigger({
   disabled: boolean;
   onPress: () => void;
   labels: { selectedModelLabel: string; triggerLabel: string };
+  providers: readonly ProviderSelectorProvider[];
   selectedProvider: string;
   serverId: string | null;
   renderTrigger: CombinedModelSelectorProps["renderTrigger"];
@@ -487,7 +492,7 @@ function ModelSelectorTrigger({
       {selectedProvider.trim().length > 0 ? (
         <View style={toolbar ? styles.toolbarGlyph : styles.glyph}>
           <ModelProviderGlyph
-            provider={selectedProvider}
+            provider={resolveProviderIconId(providers, selectedProvider)}
             serverId={serverId}
             size={toolbar?.glyph.size ?? ICON_SIZE.md}
             strokeWidth={toolbar?.glyph.strokeWidth}

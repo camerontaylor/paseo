@@ -385,6 +385,7 @@ export interface PaseoDaemonConfig {
   autoArchiveAfterMerge?: boolean;
   enableTerminalAgentHooks?: boolean;
   appendSystemPrompt?: string;
+  appendSystemPromptExcludedProviders?: string[];
   terminalProfiles?: TerminalProfile[];
   agentProfiles?: AgentProfile[];
   skillSelection?: AgentSkillSelection;
@@ -546,7 +547,9 @@ function isListenOverridden(config: PaseoDaemonConfig): boolean {
   return config.configReload?.overrideControlledPaths.includes("daemon.listen") === true;
 }
 
-function createInitialMutableDaemonConfig(config: ResolvedDaemonSettings): MutableDaemonConfig {
+export function createInitialMutableDaemonConfig(
+  config: ResolvedDaemonSettings,
+): MutableDaemonConfig {
   const providers = config.providerOverrides ?? {};
   const tools = resolveDaemonToolsFromConfigOptions({
     tools: config.tools,
@@ -585,6 +588,7 @@ function createInitialMutableDaemonConfig(config: ResolvedDaemonSettings): Mutab
     resumeOnStartup: config.resumeOnStartup === true,
     resumePrompt: config.resumePrompt ?? "Resume working.",
     appendSystemPrompt: config.appendSystemPrompt ?? "",
+    appendSystemPromptExcludedProviders: config.appendSystemPromptExcludedProviders ?? [],
     pluginsEnabled: config.pluginsEnabled ?? false,
     plugins: config.plugins ?? {},
     skills: { selection: config.skillSelection },
@@ -1085,6 +1089,7 @@ async function assemblePaseoDaemon({
     registry: agentStorage,
     timeline,
     appendSystemPrompt: config.appendSystemPrompt,
+    appendSystemPromptExcludedProviders: config.appendSystemPromptExcludedProviders,
     onWorkspaceStateMayHaveChanged: ({ cwd }) => {
       workspaceGitService.onWorkspaceStateMayHaveChanged(cwd);
     },
@@ -1986,6 +1991,11 @@ async function assemblePaseoDaemon({
             });
             daemonConfigStore.onFieldChange("appendSystemPrompt", (value) => {
               agentManager.setAppendSystemPrompt(typeof value === "string" ? value : "");
+            });
+            daemonConfigStore.onFieldChange("appendSystemPromptExcludedProviders", () => {
+              agentManager.setAppendSystemPromptExcludedProviders(
+                daemonConfigStore.get().appendSystemPromptExcludedProviders ?? [],
+              );
             });
             const relayEnabled = config.relayEnabled ?? true;
             const relayEndpoint = config.relayEndpoint ?? "relay.paseo.sh:443";

@@ -28,6 +28,14 @@ interface ViewedTimelineScenario {
   cleanup(): Promise<void>;
 }
 
+/**
+ * A wide layout pins the latest prompt above the transcript, so a committed message's text can
+ * appear twice on screen. Commit assertions read the message bubble itself.
+ */
+function expectMessageText(page: Page, text: string) {
+  return expect(page.locator('[data-message-text="true"]', { hasText: text })).toBeVisible();
+}
+
 async function seedViewedTimelineScenario(
   options: { firstAgentModel?: string } = {},
 ): Promise<ViewedTimelineScenario> {
@@ -200,7 +208,7 @@ async function startVisibleTurn(
   prompt: string,
 ): Promise<void> {
   await scenario.client.sendAgentMessage(scenario.firstAgentId, prompt);
-  await expect(page.getByText(prompt, { exact: true })).toBeVisible();
+  await expect(page.getByTestId("user-message").getByText(prompt, { exact: true })).toBeVisible();
   await expectInlineWorkingIndicator(page);
 }
 
@@ -241,7 +249,7 @@ async function openFiveMoreChats(
 }
 
 async function expectCurrentChatWithoutCatchUp(page: Page, message: string) {
-  await expect(page.getByText(message, { exact: true })).toBeVisible();
+  await expect(page.getByTestId("user-message").getByText(message, { exact: true })).toBeVisible();
   await expect(page.getByRole("alert").filter({ hasText: "Updating messages" })).toHaveCount(0);
 }
 
@@ -444,16 +452,16 @@ test.describe("Viewed agent timelines", () => {
       });
       await subscriptions.waitForSubscribedAgents([scenario.firstAgentId], { match: "includes" });
       await commitMessage(scenario, scenario.firstAgentId, "FIRST_CHAT_AFTER_REPLACEMENT");
-      await expect(page.getByText("FIRST_CHAT_AFTER_REPLACEMENT", { exact: true })).toBeVisible();
+      await expectMessageText(page, "FIRST_CHAT_AFTER_REPLACEMENT");
       await commitMessage(scenario, scenario.secondAgentId, "SECOND_CHAT_WHILE_HIDDEN");
       await selectAgent(page, "Second viewed chat");
       await expectReconnectingToastGone(page, { timeout: 3_000 });
-      await expect(page.getByText("SECOND_CHAT_WHILE_HIDDEN", { exact: true })).toBeVisible();
+      await expectMessageText(page, "SECOND_CHAT_WHILE_HIDDEN");
       await subscriptions.waitForSubscribedAgents([scenario.firstAgentId, scenario.secondAgentId], {
         match: "includes",
       });
       await commitMessage(scenario, scenario.secondAgentId, "SECOND_CHAT_AFTER_REPLACEMENT");
-      await expect(page.getByText("SECOND_CHAT_AFTER_REPLACEMENT", { exact: true })).toBeVisible();
+      await expectMessageText(page, "SECOND_CHAT_AFTER_REPLACEMENT");
       await page.screenshot({ path: testInfo.outputPath("both-chats-synchronized.png") });
     } finally {
       try {
@@ -589,7 +597,9 @@ test.describe("Viewed agent timelines", () => {
       ).toBeVisible();
       await expect(page.getByRole("textbox", { name: "Message agent..." })).toHaveCount(2);
       await commitMessage(scenario, scenario.firstAgentId, "First visible pane update.");
-      await expect(page.getByText("First visible pane update.", { exact: true })).toBeVisible();
+      await expect(
+        page.getByTestId("user-message").getByText("First visible pane update.", { exact: true }),
+      ).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Second viewed chat", exact: true }),
       ).toBeVisible();
@@ -606,9 +616,11 @@ test.describe("Viewed agent timelines", () => {
     try {
       await commitMessage(scenario, scenario.firstAgentId, "Visible before the connection drops.");
       await openAgent(page, scenario, scenario.firstAgentId);
-      const previousMessage = page.getByText("Visible before the connection drops.", {
-        exact: true,
-      });
+      const previousMessage = page
+        .getByTestId("user-message")
+        .getByText("Visible before the connection drops.", {
+          exact: true,
+        });
       await expect(previousMessage).toBeVisible();
       await expect(page.getByRole("button", { name: "First viewed chat" })).toHaveAttribute(
         "aria-selected",
@@ -640,9 +652,11 @@ test.describe("Viewed agent timelines", () => {
       await page.screenshot({ path: testInfo.outputPath("updating-chat.png") });
       gate.releaseHeldTimelineResponses();
       await expect(page.getByRole("alert").filter({ hasText: "Updating messages" })).toHaveCount(0);
-      const recoveredMessage = page.getByText("Committed while the chat reconnects.", {
-        exact: true,
-      });
+      const recoveredMessage = page
+        .getByTestId("user-message")
+        .getByText("Committed while the chat reconnects.", {
+          exact: true,
+        });
       await expect(recoveredMessage).toHaveCount(1);
       await expect(recoveredMessage).toBeVisible();
     } finally {

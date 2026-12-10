@@ -18,6 +18,8 @@ void testI18n;
 
 const {
   theme,
+  packageFeatures,
+  listWorkspaceScriptsMock,
   startWorkspaceScriptMock,
   killTerminalMock,
   listTunnelProvidersMock,
@@ -52,6 +54,8 @@ const {
   };
 
   return {
+    packageFeatures: { packageJsonScripts: false },
+    listWorkspaceScriptsMock: vi.fn(),
     theme: hoistedTheme,
     startWorkspaceScriptMock: vi.fn(async () => ({
       terminalId: "terminal-script-1",
@@ -132,7 +136,16 @@ vi.mock("@/stores/session-store", () => ({
         string,
         {
           serverInfo?: {
-            features?: { tunnelProviders?: boolean; workspaceScriptTunnels?: boolean };
+            features?: {
+              packageJsonScripts?: boolean;
+              tunnelProviders?: boolean;
+              workspaceScriptTunnels?: boolean;
+            };
+          };
+          client?: {
+            listWorkspaceScripts: typeof listWorkspaceScriptsMock;
+            startWorkspaceScript: typeof startWorkspaceScriptMock;
+            killTerminal: typeof killTerminalMock;
           };
           workspaces?: Map<string, unknown>;
         }
@@ -144,9 +157,15 @@ vi.mock("@/stores/session-store", () => ({
         "test-server": {
           serverInfo: {
             features: {
+              packageJsonScripts: packageFeatures.packageJsonScripts,
               tunnelProviders: true,
               workspaceScriptTunnels: sessionStateMock.supportsTunnels,
             },
+          },
+          client: {
+            listWorkspaceScripts: listWorkspaceScriptsMock,
+            startWorkspaceScript: startWorkspaceScriptMock,
+            killTerminal: killTerminalMock,
           },
           workspaces: new Map(),
         },
@@ -176,7 +195,17 @@ vi.mock("@/components/ui/loading-spinner", () => ({
 }));
 
 vi.mock("@/components/ui/dropdown-menu", () => ({
-  DropdownMenu: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  DropdownMenu: ({
+    children,
+    onOpenChange,
+  }: {
+    children: React.ReactNode;
+    onOpenChange?: (open: boolean) => void;
+  }) => {
+    const open = React.useCallback(() => onOpenChange?.(true), [onOpenChange]);
+    return <div onClick={open}>{children}</div>;
+  },
+  DropdownMenuLabel: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
   DropdownMenuContent: ({
     children,
     pages,
@@ -264,6 +293,24 @@ vi.mock("@/components/ui/dropdown-menu", () => ({
   }),
 }));
 
+vi.mock("@/components/ui/menu", () => ({
+  MenuTextField: ({
+    initialValue,
+    onChangeText,
+    testID,
+  }: {
+    initialValue: string;
+    onChangeText: (value: string) => void;
+    testID: string;
+  }) => {
+    const change = React.useCallback(
+      (event: React.ChangeEvent<HTMLInputElement>) => onChangeText(event.target.value),
+      [onChangeText],
+    );
+    return <input defaultValue={initialValue} onChange={change} data-testid={testID} />;
+  },
+}));
+
 vi.mock("@/components/ui/tooltip", () => ({
   Tooltip: ({ children }: { children: React.ReactNode }) => children as ReactElement,
   TooltipTrigger: ({ children }: { children: React.ReactNode }) => children as ReactElement,
@@ -282,6 +329,7 @@ function script(
 ): WorkspaceScriptPayload {
   return {
     scriptName: input.scriptName,
+    packageJson: input.packageJson,
     type: input.type ?? "script",
     hostname: input.hostname ?? input.scriptName,
     port: input.port ?? null,
@@ -329,6 +377,8 @@ function ScriptsOwner({
   });
   const sheet = useWorkspaceScriptsMenuPages({
     actions,
+    serverId: "test-server",
+    workspaceId: "workspace-1",
     scripts,
     liveTerminalIds: LIVE_TERMINAL_IDS,
     onViewTerminal: () => {},
@@ -338,6 +388,8 @@ function ScriptsOwner({
   return (
     <>
       <WorkspaceScriptsButton
+        serverId="test-server"
+        workspaceId="workspace-1"
         actions={actions}
         scripts={scripts}
         liveTerminalIds={LIVE_TERMINAL_IDS}
@@ -437,6 +489,8 @@ describe("WorkspaceScriptsButton", () => {
       },
     );
     document.body.innerHTML = "";
+    packageFeatures.packageJsonScripts = false;
+    listWorkspaceScriptsMock.mockReset();
     sessionStateMock.supportsTunnels = false;
     openedSubPagesMock.mockClear();
     startWorkspaceScriptMock.mockClear();
@@ -464,6 +518,132 @@ describe("WorkspaceScriptsButton", () => {
     current?.unmount();
     current = null;
     vi.unstubAllGlobals();
+  });
+
+  it("searches script names and package paths, revealing matches in collapsed groups", () => {
+    current = renderScripts([
+      script({ scriptName: "typecheck" }),
+      script({ scriptName: "root-build", packageJson: { path: "package.json", script: "build" } }),
+      script({
+        scriptName: "web-build",
+        packageJson: { path: "packages/web/package.json", script: "build" },
+      }),
+      script({
+        scriptName: "api-build",
+        packageJson: { path: "packages/api/package.json", script: "build" },
+      }),
+    ]);
+    const input = document.querySelector('[data-testid="workspace-scripts-search"]')!;
+    expect(document.querySelector('[data-testid="workspace-scripts-item-web-build"]')).toBeNull();
+    act(() => {
+      fireEvent.change(input, { target: { value: "WEB build" } });
+    });
+    expect(requireRow("web-build").textContent).toContain("build");
+    expect(document.querySelector('[data-testid="workspace-scripts-item-root-build"]')).toBeNull();
+    expect(document.querySelector('[data-testid="workspace-scripts-item-api-build"]')).toBeNull();
+    act(() => {
+      fireEvent.change(input, { target: { value: "typecheck" } });
+    });
+    expect(requireRow("typecheck").textContent).toContain("typecheck");
+    act(() => {
+      fireEvent.change(input, { target: { value: "missing-script" } });
+    });
+    expect(document.body.textContent).toContain("No matching scripts");
+    act(() => {
+      fireEvent.change(input, { target: { value: "" } });
+    });
+    expect(requireRow("root-build").textContent).toContain("build");
+    expect(document.querySelector('[data-testid="workspace-scripts-item-web-build"]')).toBeNull();
+  });
+
+  it("discovers scripts without paseo.json and folds nested packages independently", async () => {
+    packageFeatures.packageJsonScripts = true;
+    listWorkspaceScriptsMock.mockResolvedValue({
+      error: null,
+      scripts: [
+        script({
+          scriptName: "root-build",
+          packageJson: { path: "package.json", script: "build" },
+        }),
+        script({
+          scriptName: "web-build",
+          packageJson: { path: "packages/web/package.json", script: "build" },
+        }),
+      ],
+    });
+    current = renderScripts([]);
+    await act(async () => {
+      fireEvent.click(document.querySelector('[data-testid="workspace-scripts-button"]')!);
+    });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-testid="workspace-scripts-item-root-build"]'),
+      ).not.toBeNull(),
+    );
+    expect(document.querySelector('[data-testid="workspace-scripts-item-web-build"]')).toBeNull();
+    await act(async () => {
+      fireEvent.click(
+        document.querySelector(
+          '[data-testid="workspace-scripts-group-packages/web/package.json"]',
+        )!,
+      );
+    });
+    expect(requireRow("web-build").textContent).toContain("build");
+    expect(requireRow("web-build").textContent).not.toContain("web-build");
+    startWorkspaceScriptMock.mockResolvedValue({
+      terminalId: "terminal-script-1",
+      requestId: "start-web-build",
+      workspaceId: "workspace-1",
+      scriptName: "web-build",
+      error: null,
+    });
+    await act(async () => {
+      fireEvent.click(document.querySelector('[data-testid="workspace-scripts-start-web-build"]')!);
+    });
+    expect(startWorkspaceScriptMock).toHaveBeenCalledWith("workspace-1", "web-build");
+    await act(async () => {
+      fireEvent.click(
+        document.querySelector(
+          '[data-testid="workspace-scripts-group-packages/web/package.json"]',
+        )!,
+      );
+    });
+    expect(document.querySelector('[data-testid="workspace-scripts-item-web-build"]')).toBeNull();
+  });
+
+  it("shows discovery errors and allows retry", async () => {
+    packageFeatures.packageJsonScripts = true;
+    listWorkspaceScriptsMock.mockResolvedValueOnce({ error: "Invalid package.json", scripts: [] });
+    current = renderScripts([]);
+    await act(async () => {
+      fireEvent.click(document.querySelector('[data-testid="workspace-scripts-button"]')!);
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Invalid package.json"));
+    listWorkspaceScriptsMock.mockResolvedValue({
+      error: null,
+      scripts: [
+        script({
+          scriptName: "root-build",
+          packageJson: { path: "package.json", script: "build" },
+        }),
+      ],
+    });
+    const retry = Array.from(document.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Retry"),
+    );
+    expect(retry).toBeDefined();
+    await act(async () => {
+      fireEvent.click(retry!);
+    });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-testid="workspace-scripts-item-root-build"]'),
+      ).not.toBeNull(),
+    );
+    expect(document.body.textContent).not.toContain("Invalid package.json");
+    expect(
+      document.querySelector('[data-testid="workspace-scripts-group-package.json"]'),
+    ).toBeNull();
   });
 
   it("keeps completed script row icons visible and muted while the menu content stays mounted", async () => {

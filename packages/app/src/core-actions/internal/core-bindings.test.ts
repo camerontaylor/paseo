@@ -250,10 +250,10 @@ describe("keyboard-shortcuts", () => {
       action: "paseo/workspace.previous",
     },
     {
-      name: "matches workspace relative navigation on desktop via Mod+]",
+      name: "matches history forward on desktop via Mod+]",
       event: { key: "]", code: "BracketRight", ctrlKey: true },
       context: { usesDesktopBindings: true },
-      action: "paseo/workspace.next",
+      action: "paseo/navigation.forward",
     },
     {
       name: "matches tab relative navigation via Alt+Shift+]",

@@ -25,6 +25,12 @@ import {
 import { z } from "zod";
 import type { CodexUsageInput } from "../shared/input.js";
 
+/**
+ * A usage input that names a credential store. Provider-account inputs carry no route until their
+ * credential is written, so only route-carrying inputs can reach the account and quota readers.
+ */
+type RouteInput = Extract<CodexUsageInput, { route: unknown }>;
+
 const authSchema = z.object({
   tokens: z
     .object({
@@ -120,12 +126,12 @@ export async function discover(
 function globalRoutes(
   scope: Extract<UsageScope, { kind: "global" }>,
   lookup: StoreLookup,
-): CodexUsageInput[] {
+): RouteInput[] {
   const env = lookup.env ?? process.env;
   const home = lookup.home ?? homedir();
   const codexEnv = scope.launch ? { ...lookup.env, ...scope.launch.env } : env;
   const codexHome = scope.launch ? codexEnv.HOME || codexEnv.USERPROFILE || home : home;
-  const candidates: CodexUsageInput[] = [];
+  const candidates: RouteInput[] = [];
   if (!shouldSuppressLocalCodexAuth(codexEnv, scope.launch)) {
     const paths = [
       ...(codexEnv.CODEX_HOME ? [join(codexEnv.CODEX_HOME, "auth.json")] : []),
@@ -146,11 +152,7 @@ function globalRoutes(
  * The database wins whenever it holds an OpenAI login; the file stays the
  * source for v1 installations that have no such database.
  */
-function opencodeRoutes(
-  env: NodeJS.ProcessEnv,
-  home: string,
-  lookup: StoreLookup,
-): CodexUsageInput[] {
+function opencodeRoutes(env: NodeJS.ProcessEnv, home: string, lookup: StoreLookup): RouteInput[] {
   const { file, database } = opencodeStorePaths(env, home);
   const logins = readOpencodeOauth(database, lookup);
   if (!logins.length) return [{ route: { store: "opencode", path: file } }];
@@ -162,7 +164,7 @@ function opencodeRoutes(
 function sessionRoutes(
   scope: Extract<UsageScope, { kind: "session" }>,
   lookup: StoreLookup,
-): CodexUsageInput[] {
+): RouteInput[] {
   const env = scope.env;
   const home = lookup.home ?? homedir();
   if (scope.provider === "codex") {
@@ -225,9 +227,38 @@ function shouldSuppressLocalCodexAuth(
 }
 
 export async function readAuth(
-  input: CodexUsageInput,
+  input: CodexUsageInput | Record<string, never>,
   lookup: StoreLookup = {},
 ): Promise<Auth | null> {
+  if (isRouteInput(input)) return readRouteAuth(input, lookup);
+  if ("providerId" in input) {
+    if (!input.codexHome) return null;
+    return readRouteAuth(
+      { route: { store: "codex", path: join(input.codexHome, "auth.json") } },
+      lookup,
+    );
+  }
+  // A provider with no account yet asks for whatever local Codex credential exists, so the row can
+  // still show a quota.
+  const env = lookup.env ?? process.env;
+  const home = lookup.home ?? homedir();
+  const paths = [
+    ...(env.CODEX_HOME ? [join(env.CODEX_HOME, "auth.json")] : []),
+    join(home, ".config", "codex", "auth.json"),
+    join(home, ".codex", "auth.json"),
+  ];
+  for (const path of new Set(paths)) {
+    const auth = await readRouteAuth({ route: { store: "codex", path } }, lookup);
+    if (auth) return auth;
+  }
+  return null;
+}
+
+function isRouteInput(input: CodexUsageInput | Record<string, never>): input is RouteInput {
+  return "route" in input;
+}
+
+async function readRouteAuth(input: RouteInput, lookup: StoreLookup = {}): Promise<Auth | null> {
   const route = input.route;
   if (route.store === "opencode-db") {
     const login = readOpencodeOauth(route.path, lookup).find(
@@ -336,7 +367,7 @@ export async function fetchUsage(
 ): Promise<UsageReport> {
   const auth = await readAuth(input, lookup);
   if (!auth) throw new Error("Codex login store no longer exists");
-  const refreshedBy = providerId(input.route.store);
+  const refreshedBy = "route" in input ? providerId(input.route.store) : input.providerId;
   if (auth.expires !== undefined && auth.expires <= (lookup.now ?? Date.now)())
     return unavailable({
       kind: "expired",
@@ -447,7 +478,7 @@ function claimString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-function accountIdentity(auth: Auth, input: CodexUsageInput): { key: string; label?: string } {
+function accountIdentity(auth: Auth, input: RouteInput): { key: string; label?: string } {
   const access = jwtClaims(auth.token);
   const id = jwtClaims(auth.idToken);
   const accessAuth = claimObject(access, "https://api.openai.com/auth");
@@ -466,7 +497,7 @@ function accountIdentity(auth: Auth, input: CodexUsageInput): { key: string; lab
   return { key: key ?? hashAccountKey(JSON.stringify(input.route)), ...(label ? { label } : {}) };
 }
 
-function harnessLabel(input: CodexUsageInput): string {
+function harnessLabel(input: RouteInput): string {
   const labels = {
     codex: "Codex",
     opencode: "OpenCode",
@@ -477,6 +508,25 @@ function harnessLabel(input: CodexUsageInput): string {
 }
 
 /** The canonical provider and CLI behind each credential store. */
-function providerId(store: CodexUsageInput["route"]["store"]): string {
+function providerId(store: RouteInput["route"]["store"]): string {
   return store === "opencode-db" ? "opencode" : store;
+}
+
+/**
+ * The account behind an input. A configured provider account is its own identity even before a
+ * credential exists, so the row stays visible with the label the user chose.
+ */
+export async function identify(
+  input: CodexUsageInput | Record<string, never>,
+  lookup: StoreLookup = {},
+): Promise<{ key: string; label?: string } | null> {
+  if ("providerId" in input) return { key: `provider.${input.providerId}`, label: input.label };
+  const auth = await readAuth(input, lookup);
+  if (!auth) return null;
+  return accountIdentity(auth, {
+    route:
+      "route" in input
+        ? input.route
+        : { store: "codex", path: join(lookup.home ?? homedir(), ".codex", "auth.json") },
+  });
 }
