@@ -77,6 +77,15 @@ if [ "$PRODUCT_NAME" != "Paseo" ]; then
   BUILDER_NAME_ARGS=(-c.productName="$PRODUCT_NAME" -c.appId="$APP_ID")
 fi
 
+# v0.20.3 moved the mac icon to an Icon Composer document, which only Xcode's
+# actool (26 or later) can compile. Packaging hosts here run Command Line Tools,
+# so fall back to the legacy .icns: electron-builder then copies it instead of
+# invoking actool, and the bundle keeps the icon it had before the switch.
+ICON_ARGS=()
+if ! xcrun --find actool >/dev/null 2>&1; then
+  ICON_ARGS=(-c.mac.icon=assets/icon.icns)
+fi
+
 # Re-enter with every workspace stamped before Metro or electron-builder runs.
 if [ "${PASEO_BUILD_VERSION_STAMPED:-}" != 1 ]; then
   export PASEO_PACKAGE_VERSION
@@ -133,7 +142,8 @@ log "3/3 electron-builder (unsigned, no notarization, v$VERSION, $APP_NAME)"
     -c.mac.notarize=false \
     -c.mac.target=dir \
     -c.extraMetadata.version="$VERSION" \
-    ${BUILDER_NAME_ARGS[@]+"${BUILDER_NAME_ARGS[@]}"} )
+    ${BUILDER_NAME_ARGS[@]+"${BUILDER_NAME_ARGS[@]}"} \
+    ${ICON_ARGS[@]+"${ICON_ARGS[@]}"} )
 
 # electron-builder names the .app directory after executableName, which the
 # config pins to "Paseo" and -c.productName does not touch. Do not override that
