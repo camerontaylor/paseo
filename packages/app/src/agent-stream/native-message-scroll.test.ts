@@ -48,7 +48,7 @@ describe("native message scrolling", () => {
   ] as const)("addresses %s in forward combined list order", (id, index) => {
     const h = harness([
       message("history"),
-      { kind: "plugin", id: "replacement", sourceId: "source" } as StreamItem,
+      { kind: "plugin", id: "replacement", source: message("source") } as StreamItem,
       message("live"),
     ]);
     h.scrollToMessage(id);

@@ -39,12 +39,18 @@ export const CLIENT_CAPS = {
   // COMPAT(timelineReplacementInvalidation): added in v0.5.0, remove legacy
   // reconstructed timeline replay after 2027-02-21 once the client floor supports invalidation.
   timelineReplacementInvalidation: "timeline_replacement_invalidation",
+  // COMPAT(timelineRewindOperations): added in v0.18.0, remove after 2027-05-25 once the client
+  // floor applies rewinds. Clients without it see a rewound history under a derived epoch.
+  timelineRewindOperations: "timeline_rewind_operations",
   // COMPAT(timelineNotifications): added in v0.7.2. The daemon omits notification
   // timeline items for older clients whose strict timeline union rejects them.
   // Remove after 2027-03-03 once the supported client floor is >= v0.7.2.
   timelineNotifications: "timeline_notifications",
   // COMPAT(pluginTimelineItems): added in v0.8.0, remove after 2027-03-07 once client floor >= v0.8.0.
   pluginTimelineItems: "plugin_timeline_items",
+  // COMPAT(timelineProviderSwitches): added in v0.18.0, remove after 2027-05-25 once client floor >= v0.18.0.
+  // The daemon omits provider_switch timeline items for older clients whose strict union rejects them.
+  timelineProviderSwitches: "timeline_provider_switches",
   workspaceSetupObservation: "workspace_setup_observation",
   // COMPAT(pluginBinaryPayloads): added in v0.15.0, remove after 2027-05-02 once client floor >= v0.15.0.
   // The daemon sends plugin RPC outputs as binary opcode 0x21 only to clients that decode it.
@@ -55,10 +61,6 @@ export const CLIENT_CAPS = {
   // Sources without it never receive agent-level background agents in inclusive lists or
   // update subscriptions, because older apps auto-open a tab for every replicated root agent.
   backgroundAgents: "background_agents",
-  // COMPAT(durableAgentQueue): fork addition (TM-02). The daemon only mirrors
-  // `agent.queue.update` to clients that advertise this, so a client with a
-  // strict outbound union never receives the event.
-  durableAgentQueue: "durable_agent_queue",
   // COMPAT(durableVoiceInputV1): fork addition (TM-04). Gate for voice
   // attachment admission into the durable queue and the receipt-read RPC.
   // Keep the gate while stock peers are supported.

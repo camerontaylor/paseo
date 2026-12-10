@@ -18,12 +18,11 @@ import {
   expectComposerVisible,
   cancelAgent,
   composerLocator,
+  configureComposerInterruptSend,
   expectQueuedMessageButton,
   fillComposerDraft,
   holdSendButton,
   sendDraftToQueue,
-  configureComposerQueueSend,
-  queueComposerWithButton,
   startRunningMockAgent,
   submitMessage,
 } from "../support/helpers/composer";
@@ -34,6 +33,7 @@ import {
   waitForWorkspaceTabsVisible,
 } from "../support/helpers/workspace-tabs";
 import { getServerId } from "../support/helpers/server-id";
+import { openSettingsSection } from "../support/helpers/settings";
 import { buildHostWorkspaceRoute } from "@/utils/host-routes";
 import { WORKSPACE_DECK_MAX_MOUNTED_WORKSPACES } from "@/screens/workspace/workspace-deck-retention";
 import { delayBrowserAgentCreatedStatus } from "../support/helpers/new-workspace";
@@ -74,150 +74,6 @@ const IMAGE = {
     "base64",
   ),
 };
-
-for (const width of [1280, 390]) {
-  baseTest(
-    `U2d durable queue admits, deletes and promotes independent items at ${width}px`,
-    async ({ page }, testInfo) => {
-      await page.setViewportSize({ width, height: 960 });
-      await configureComposerQueueSend(page);
-      const wire = await installDaemonWebSocketGate(page);
-      const agent = await seedRunningMockAgentWorkspaceForQueue(page, width);
-      const receipts = [];
-      try {
-        for (const action of ["delete", "promote"] as const) {
-          const prompt = `U2d ${action} independent item ${width}`;
-          await fillComposerDraft(page, prompt);
-          await queueComposerWithButton(page);
-          await expect
-            .poll(async () =>
-              (await agent.client.listQueuedAgentMessages(agent.agentId)).items.map((item) => ({
-                text: item.text,
-                deliveryState: item.deliveryState,
-              })),
-            )
-            .toEqual([{ text: prompt, deliveryState: "pending" }]);
-          receipts.push(await agent.client.listQueuedAgentMessages(agent.agentId));
-          await expect(page.getByText(prompt, { exact: true })).toBeVisible();
-          await expect(page.getByRole("button", { name: "Send queued message now" })).toBeVisible();
-          await expect(page.getByText("Sending...", { exact: true })).toHaveCount(0);
-          await expect(page.getByText("Unconfirmed", { exact: true })).toHaveCount(0);
-          await page.screenshot({ path: testInfo.outputPath(`queue-${action}-pending.png`) });
-          if (action === "delete") {
-            await page.getByRole("button", { name: "Queued message options" }).click();
-            const confirmation = page.waitForEvent("dialog");
-            const deleting = page.getByText("Delete", { exact: true }).click();
-            const dialog = await confirmation;
-            expect(dialog.type()).toBe("confirm");
-            expect(dialog.message()).toBe(
-              "Delete queued message?\n\nIt will be removed for every device connected to this agent",
-            );
-            await dialog.accept();
-            await deleting;
-            await expect(page.getByText(prompt, { exact: true })).toHaveCount(0);
-            await expect(page.getByTestId("user-message").filter({ hasText: prompt })).toHaveCount(
-              0,
-            );
-          } else {
-            await page.getByRole("button", { name: "Send queued message now" }).click();
-            await expect(
-              page.getByTestId("user-message").filter({ hasText: prompt }),
-            ).toBeVisible();
-          }
-          await expect
-            .poll(async () => (await agent.client.listQueuedAgentMessages(agent.agentId)).items)
-            .toEqual([]);
-          await expect(page.getByRole("button", { name: "Send queued message now" })).toHaveCount(
-            0,
-          );
-          receipts.push(await agent.client.listQueuedAgentMessages(agent.agentId));
-        }
-        expect(wire.getClientRequestCount("agent.queue.enqueue.request")).toBe(2);
-        expect(wire.getClientRequestCount("agent.queue.delete.request")).toBe(2);
-        await testInfo.attach("queue-daemon-and-wire", {
-          body: JSON.stringify({ receipts, requests: wire.getClientRequestCounts() }, null, 2),
-          contentType: "application/json",
-        });
-        await page.screenshot({ path: testInfo.outputPath("queue-promoted.png") });
-      } finally {
-        await agent.cleanup();
-      }
-    },
-  );
-
-  baseTest(
-    `U2d absent queue capability keeps the local queue with zero durable RPC at ${width}px`,
-    async ({ page }, testInfo) => {
-      await page.setViewportSize({ width, height: 960 });
-      await configureComposerQueueSend(page);
-      const wire = await installDaemonWebSocketGate(page);
-      wire.setServerFeaturesStripped(["durableAgentQueueV1"]);
-      const agent = await seedRunningMockAgentWorkspaceForQueue(page, width);
-      try {
-        const prompt = `U2d local queue ${width}`;
-        await fillComposerDraft(page, prompt);
-        await queueComposerWithButton(page);
-        await expect(page.getByText(prompt, { exact: true })).toBeVisible();
-        await expect(page.getByRole("button", { name: "Send queued message now" })).toBeVisible();
-        expect((await agent.client.listQueuedAgentMessages(agent.agentId)).items).toEqual([]);
-        expect(
-          Object.keys(wire.getClientRequestCounts()).filter((type) =>
-            type.startsWith("agent.queue."),
-          ),
-        ).toEqual([]);
-        await page.getByRole("button", { name: "Send queued message now" }).click();
-        await expect(page.getByTestId("user-message").filter({ hasText: prompt })).toBeVisible();
-        await expect(page.getByRole("button", { name: "Send queued message now" })).toHaveCount(0);
-        expect((await agent.client.listQueuedAgentMessages(agent.agentId)).items).toEqual([]);
-        expect(
-          Object.keys(wire.getClientRequestCounts()).filter((type) =>
-            type.startsWith("agent.queue."),
-          ),
-        ).toEqual([]);
-        await testInfo.attach("local-queue-wire", {
-          body: JSON.stringify(wire.getClientRequestCounts(), null, 2),
-          contentType: "application/json",
-        });
-        await page.screenshot({ path: testInfo.outputPath("local-queue-sent.png") });
-      } finally {
-        await agent.cleanup();
-      }
-    },
-  );
-}
-
-async function seedRunningMockAgentWorkspaceForQueue(page: Page, width: number) {
-  const agent = await seedMockAgentWorkspace({
-    repoPrefix: `u2d-queue-${width}-`,
-    title: `U2d queue ${width}`,
-    model: "five-minute-stream",
-    initialPrompt: "Keep running while independent queue items are exercised.",
-  });
-  try {
-    await agent.client.waitForAgentUpsert(
-      agent.agentId,
-      (snapshot) => snapshot.status === "running",
-      15_000,
-    );
-    await openAgentRoute(page, agent);
-    await expectComposerVisible(page);
-    if (width === 390) {
-      await page.getByTestId("workspace-tab-switcher-trigger").click();
-      await expect(page.getByText(`U2d queue ${width}`, { exact: true })).toBeVisible();
-      await expect(page.getByRole("progressbar", { name: "Agent running" })).toBeVisible();
-      await page.mouse.click(width / 2, 24);
-      await expect(page.getByTestId("workspace-tab-switcher-new-agent")).not.toBeVisible();
-      await expect(page.getByRole("button", { name: "Stop agent", exact: true })).toBeVisible();
-      await expectInlineWorkingIndicator(page);
-    } else {
-      await expectRunningAgentChrome(page, `U2d queue ${width}`);
-    }
-    return agent;
-  } catch (error) {
-    await agent.cleanup().catch(() => {});
-    throw error;
-  }
-}
 
 interface SubmissionScenario {
   existingPrompt: string;
@@ -496,6 +352,7 @@ async function selectSendBehaviorInSettings(
   behaviorLabel: string,
   stored: string,
 ): Promise<void> {
+  await openSettingsSection(page, "chat");
   await page.getByRole("button", { name: /^Default send: / }).click();
   await page.getByRole("menuitem", { name: behaviorLabel, exact: true }).click();
   await expect
@@ -548,15 +405,6 @@ async function queueMessage(page: Page, prompt: string): Promise<void> {
   await sendDraftToQueue(page);
 }
 
-async function expectQueuedSendFailuresRestored(page: Page, prompts: string[]): Promise<void> {
-  await expect(page.getByRole("button", { name: "Send queued message now" })).toHaveCount(
-    prompts.length,
-  );
-  for (const prompt of prompts) {
-    await expect(page.getByTestId("user-message").filter({ hasText: prompt })).toHaveCount(0);
-  }
-}
-
 async function expectFailedSubmissionRestored(page: Page, prompt: string): Promise<void> {
   await expectComposerDraft(page, prompt);
   await expectComposerEditable(page);
@@ -575,14 +423,14 @@ async function expectInterruptedTurnOrderAfterReconnect(
   });
   const prompt = "Keep this prompt before its response.";
   try {
+    await configureComposerInterruptSend(page);
     await openAgentRoute(page, { workspaceId: agent.workspaceId, agentId: agent.agentId });
     await expectComposerVisible(page);
     await agent.client.sendAgentMessage(agent.agentId, "Start the turn that will be interrupted.");
     await expect(page.getByRole("button", { name: /stop|cancel/i }).first()).toBeVisible();
     await expect(page.getByText("Cycle 1", { exact: true })).toBeVisible();
-    await queueMessage(page, prompt);
     gate.setAgentStreamSuppressed(true);
-    await page.getByRole("button", { name: "Send queued message now" }).click();
+    await submitMessage(page, prompt);
     const promptRow = page.getByTestId("user-message").filter({ hasText: prompt });
     await expect(promptRow).toBeVisible();
     await gate.waitForServerMessage("send_agent_message_response");
@@ -803,14 +651,14 @@ async function expectLegacyAssistantStartsAfterInterruptedPrompt(
   });
   const prompt = "Start the replacement answer after this prompt.";
   try {
+    await configureComposerInterruptSend(page);
     await openAgentRoute(page, { workspaceId: agent.workspaceId, agentId: agent.agentId });
     await expectComposerVisible(page);
     await agent.client.sendAgentMessage(agent.agentId, "Start the interrupted answer.");
     await expect(page.getByText("Cycle 1", { exact: true })).toBeVisible();
-    await queueMessage(page, prompt);
     gate.setAssistantMessageIdsStripped(true);
     gate.setAgentStreamEventSuppressed("turn_canceled", true);
-    await page.getByRole("button", { name: "Send queued message now" }).click();
+    await submitMessage(page, prompt);
     const promptRow = page.getByTestId("user-message").filter({ hasText: prompt });
     const replacementAnswer = page.getByText("(end of synthetic stream)", { exact: true }).last();
     await expect(promptRow).toBeVisible();
@@ -1242,6 +1090,7 @@ test.describe("Agent message submission", () => {
       gate.holdNextServerMessage("cancel_agent_response");
       await page.getByRole("button", { name: "Stop agent", exact: true }).click();
       await gate.waitForHeldServerMessage();
+      await page.getByRole("button", { name: "Send queued message now" }).click();
 
       await expect(page.getByTestId("user-message").filter({ hasText: secondPrompt })).toHaveCount(
         1,
@@ -1370,6 +1219,30 @@ test.describe("Agent message submission", () => {
     await retryRestoredSubmission(page, prompt);
   });
 
+  test("keeps a follow-up draft after the earlier send is rejected", async ({ page }, testInfo) => {
+    const gate = await gateNextAgentMessage(page);
+    const agent = await seedMockAgentWorkspace({
+      repoPrefix: `pending-rejection-${testInfo.workerIndex}-`,
+      title: "Pending rejection",
+      model: "ten-second-stream",
+      featureValues: { mockPromptRejections: 1 },
+    });
+    try {
+      await openAgentRoute(page, { workspaceId: agent.workspaceId, agentId: agent.agentId });
+      await expectAgentIdle(page);
+      await submitMessage(page, "Send this first.");
+      await gate.waitForRequest();
+      await fillComposerDraft(page, "Keep this follow-up.");
+      gate.accept();
+      await expect(
+        page.getByRole("alert").filter({ hasText: "Requested mock prompt rejection" }),
+      ).toBeVisible();
+      await expectComposerDraft(page, "Keep this follow-up.");
+    } finally {
+      await agent.cleanup();
+    }
+  });
+
   test("restores an ambiguous Steer failure without retrying or interrupting", async ({
     page,
   }, testInfo) => {
@@ -1487,6 +1360,8 @@ test.describe("Agent message submission", () => {
       await test.step("holding Send queues the draft", async () => {
         await fillComposerDraft(page, queuedPrompt);
         await holdSendButton(page, "Send and steer");
+        expect((await gate.waitForRequest()).activeTurnBehavior).toBe("queue");
+        gate.accept();
         await expectQueuedMessageButton(page);
         await expectComposerDraft(page, "");
         await expectAgentReadyToInterrupt(page);
@@ -1495,19 +1370,22 @@ test.describe("Agent message submission", () => {
         ).toHaveCount(0);
       });
 
-      await test.step("tapping Send still steers", async () => {
+      await test.step("tapping Send still steers without sweeping the queued row", async () => {
         const steeredPrompt = "Steer this turn with a tap.";
         await fillComposerDraft(page, steeredPrompt);
         await page.getByRole("button", { name: "Send and steer", exact: true }).click();
 
-        const request = await gate.waitForRequest();
+        const request = await gate.waitForRequest(2);
         expect(request.text).toBe(steeredPrompt);
         expect(request.activeTurnBehavior).toBe("steer");
-        gate.accept();
+        gate.accept(1);
+        const steeredMessage = page.getByTestId("user-message").filter({ hasText: steeredPrompt });
+        await expect(steeredMessage).toHaveCount(1);
+        await expect(steeredMessage).toHaveAttribute("aria-busy", "false");
+        await expect(page.getByRole("button", { name: "Send queued message now" })).toHaveCount(1);
         await expect(
-          page.getByTestId("user-message").filter({ hasText: steeredPrompt }),
-        ).toHaveCount(1);
-        await expectQueuedMessageButton(page);
+          page.getByTestId("user-message").filter({ hasText: queuedPrompt }),
+        ).toHaveCount(0);
       });
     } finally {
       await agent.cleanup();
@@ -1524,26 +1402,21 @@ test.describe("Agent message submission", () => {
     await replaySteeredSleepTurnInBrowser(page, testInfo, "codex");
   });
 
-  test("restores overlapping queued sends when their connection fails", async ({
-    page,
-  }, testInfo) => {
+  test("restores the draft when queueing loses the connection", async ({ page }, testInfo) => {
     test.setTimeout(120_000);
     const gate = await gateNextAgentMessage(page);
     const agent = await startRunningMockAgent(page, {
-      prefix: `overlapping-queued-send-${testInfo.workerIndex}-`,
+      prefix: `queue-connection-lost-${testInfo.workerIndex}-`,
       model: "one-minute-stream",
-      prompt: "Keep the agent running while messages queue.",
+      prompt: "Keep the agent running while a message queues.",
     });
-    const prompts = ["Restore the first queued send.", "Restore the second queued send."];
+    const prompt = "Keep this draft if queueing fails.";
     try {
-      await queueMessage(page, prompts[0]);
-      await queueMessage(page, prompts[1]);
-      await page.getByRole("button", { name: "Send queued message now" }).first().click();
-      await gate.waitForRequest(1);
-      await page.getByRole("button", { name: "Send queued message now" }).first().click();
-      await gate.waitForRequest(2);
+      await fillComposerDraft(page, prompt);
+      await sendDraftToQueue(page);
+      await gate.waitForRequest();
       await gate.disconnect();
-      await expectQueuedSendFailuresRestored(page, prompts);
+      await expectFailedSubmissionRestored(page, prompt);
     } finally {
       await agent.cleanup();
     }

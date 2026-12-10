@@ -1,189 +1,273 @@
-import { describe, expect, it } from "vitest";
-import { z } from "zod";
+import { describe, expect, test } from "vitest";
 
-import { CLIENT_CAPS } from "./client-capabilities";
 import {
-  AgentQueueEnqueueRequestSchema,
-  AgentQueueMutationRequestSchema,
-  AgentQueueUpdateMessageSchema,
-  SendAgentMessageRequestSchema,
+  AgentQueueCollection,
+  QueuedAgentMessagePayloadSchema,
+  QueuedMessageSenderSchema,
+  SendAgentMessageResponseMessageSchema,
   ServerInfoStatusPayloadSchema,
   SessionEventSubscriptionSchema,
-  SessionEventsSetSubscriptionRequestSchema,
   SessionInboundMessageSchema,
   SessionOutboundMessageSchema,
-} from "./messages";
+} from "./messages.js";
 
-/**
- * A released daemon's view of the send request. It knows nothing about queue
- * intent, which is exactly the mixed-version case the legacy contract protects.
- */
-const ReleasedSendRequestSchema = z.object({
-  type: z.literal("send_agent_message_request"),
-  requestId: z.string(),
-  agentId: z.string(),
-  text: z.string(),
-  messageId: z.string().optional(),
-});
+const USER_ITEM = {
+  id: "msg-1",
+  seq: 1,
+  enqueuedAt: "2026-11-30T08:00:00.000Z",
+  text: "Follow up on the build",
+  sender: { kind: "user" as const },
+  held: false,
+  state: "queued" as const,
+};
 
-describe("durable agent queue wire contract", () => {
-  it("requires an explicit delivery intent on admission", () => {
-    const admitted = AgentQueueEnqueueRequestSchema.parse({
-      type: "agent.queue.enqueue.request",
-      requestId: "req-1",
-      agentId: "agent-1",
-      itemId: "item-1",
-      text: "follow-up",
-      intent: "steer_strict",
+const AGENT_ITEM = {
+  id: "msg-2",
+  seq: 2,
+  enqueuedAt: "2026-11-30T08:00:01.000Z",
+  text: "Worker finished",
+  attachments: [
+    {
+      type: "uploaded_file" as const,
+      id: "up-1",
+      fileName: "shot.png",
+      mimeType: "image/png",
+      size: 123,
+      path: "/tmp/uploads/up-1/shot.png",
+      role: "image" as const,
+    },
+  ],
+  sender: {
+    kind: "agent_message" as const,
+    agentId: "agent-worker",
+    serverId: "server-1",
+    title: "Worker",
+  },
+  held: true,
+  state: "dispatching" as const,
+};
+
+describe("agent message queue protocol", () => {
+  test("parses all queued message sender variants and payloads", () => {
+    for (const sender of [
+      { kind: "user" },
+      { kind: "agent_message", agentId: "agent-1", serverId: "srv-1", title: "Worker" },
+      { kind: "agent_notification", agentId: "agent-2", event: "finished" },
+      { kind: "change_request_update", url: "https://github.com/org/repo/pull/42" },
+    ]) {
+      expect(QueuedMessageSenderSchema.parse(sender)).toEqual(sender);
+    }
+
+    expect(QueuedAgentMessagePayloadSchema.parse(USER_ITEM)).toEqual(USER_ITEM);
+    expect(QueuedAgentMessagePayloadSchema.parse(AGENT_ITEM)).toEqual(AGENT_ITEM);
+  });
+
+  test("accepts queue sync, withdraw, and promote requests and responses", () => {
+    expect(
+      SessionInboundMessageSchema.parse({
+        type: "agent.queue.sync.request",
+        requestId: "req-sync",
+        args: { agentId: "agent-1" },
+        subscribe: {},
+        sync: { epoch: "epoch-1", afterSeq: 2 },
+      }),
+    ).toMatchObject({
+      args: { agentId: "agent-1" },
+      requestId: "req-sync",
+      subscribe: {},
+      sync: { epoch: "epoch-1", afterSeq: 2 },
     });
-    expect(admitted.intent).toBe("steer_strict");
-
-    // Omitting the intent is a parse failure, not a silent "queue" default:
-    // admission is never inferred from a message the daemon did not classify.
-    expect(() =>
-      AgentQueueEnqueueRequestSchema.parse({
-        type: "agent.queue.enqueue.request",
-        requestId: "req-2",
+    expect(
+      SessionInboundMessageSchema.safeParse({
+        type: "agent.queue.sync.request",
+        requestId: "req-flat",
         agentId: "agent-1",
-        itemId: "item-2",
-        text: "follow-up",
-      }),
-    ).toThrow();
-  });
+      }).success,
+    ).toBe(false);
 
-  it("registers every queue RPC on the session unions", () => {
-    for (const type of [
-      "agent.queue.enqueue.request",
-      "agent.queue.update.request",
-      "agent.queue.reorder.request",
-      "agent.queue.delete.request",
-      "agent.queue.retry.request",
-      "agent.queue.send_now.request",
-      "agent.queue.list.request",
-      "agent.queue.get_item_images.request",
-    ]) {
-      expect(
-        SessionInboundMessageSchema.options.map((option) => option.shape.type.value),
-      ).toContain(type);
-    }
-    for (const type of [
-      "agent.queue.enqueue.response",
-      "agent.queue.update.response",
-      "agent.queue.reorder.response",
-      "agent.queue.delete.response",
-      "agent.queue.retry.response",
-      "agent.queue.send_now.response",
-      "agent.queue.list.response",
-      "agent.queue.get_item_images.response",
-      "agent.queue.update",
-    ]) {
-      expect(
-        SessionOutboundMessageSchema.options.map((option) => option.shape.type.value),
-      ).toContain(type);
-    }
-  });
-
-  it("lets a queue-aware client subscribe to the queue broadcast", () => {
-    // A client cannot mirror the queue without subscribing to it, and the
-    // daemon only delivers the event to durableAgentQueue-capable clients.
-    expect(SessionEventSubscriptionSchema.options).toContain("agent.queue.update");
-    expect(() =>
-      SessionEventsSetSubscriptionRequestSchema.parse({
-        type: "session.events.set_subscription.request",
-        requestId: "req-1",
-        events: ["agent.queue.update"],
-      }),
-    ).not.toThrow();
-  });
-
-  it("never sends image bytes in a queue snapshot", () => {
-    const broadcast = AgentQueueUpdateMessageSchema.parse({
-      type: "agent.queue.update",
-      payload: {
-        agentId: "agent-1",
-        revision: 3,
-        items: [
-          {
-            id: "item-1",
-            text: "look at this",
-            intent: "queue",
-            deliveryState: "uncertain",
-            attempts: 1,
-            lastError: "agent_request_outcome_unknown",
-            images: [{ id: "image-1", mimeType: "image/png", byteSize: 3 }],
-            createdAt: "2026-01-01T00:00:00.000Z",
+    expect(
+      SessionOutboundMessageSchema.parse({
+        type: "agent.queue.sync.response",
+        payload: {
+          requestId: "req-sync",
+          subscriptionId: "sub-1",
+          sync: { mode: "snapshot", epoch: "epoch-1", headSeq: 3, reason: "no_cursor" },
+          snapshot: {
+            items: [
+              { seq: 1, value: USER_ITEM },
+              { seq: 3, value: AGENT_ITEM },
+            ],
+            meta: { held: false },
           },
-        ],
+          error: null,
+        },
+      }),
+    ).toMatchObject({
+      payload: {
+        sync: { mode: "snapshot", epoch: "epoch-1", headSeq: 3 },
+        snapshot: { items: [{ value: USER_ITEM }, { value: AGENT_ITEM }], meta: { held: false } },
       },
     });
-    expect(broadcast.payload.items[0]?.deliveryState).toBe("uncertain");
-    expect(JSON.stringify(broadcast)).not.toContain("data:");
+
+    expect(
+      SessionOutboundMessageSchema.parse({
+        type: "agent.queue.sync.response",
+        payload: {
+          requestId: "req-changes",
+          subscriptionId: "sub-1",
+          sync: { mode: "changes", epoch: "epoch-1", headSeq: 5 },
+          delta: { upserts: [], removals: [{ id: "msg-1", seq: 5 }] },
+          error: null,
+        },
+      }),
+    ).toMatchObject({
+      payload: { delta: { upserts: [], removals: [{ id: "msg-1", seq: 5 }] }, error: null },
+    });
+
+    expect(
+      SessionInboundMessageSchema.parse({
+        type: "agent.queue.withdraw.request",
+        agentId: "agent-1",
+        messageId: "msg-1",
+        requestId: "req-withdraw",
+      }),
+    ).toMatchObject({ agentId: "agent-1", messageId: "msg-1", requestId: "req-withdraw" });
+
+    expect(
+      SessionOutboundMessageSchema.parse({
+        type: "agent.queue.withdraw.response",
+        payload: {
+          requestId: "req-withdraw",
+          agentId: "agent-1",
+          messageId: "msg-1",
+          withdrawn: true,
+          item: USER_ITEM,
+          reason: null,
+          error: null,
+        },
+      }),
+    ).toMatchObject({ payload: { withdrawn: true, item: USER_ITEM } });
+
+    for (const reason of ["not_found", "already_dispatching"] as const) {
+      expect(
+        SessionOutboundMessageSchema.parse({
+          type: "agent.queue.withdraw.response",
+          payload: {
+            requestId: "req-withdraw",
+            agentId: "agent-1",
+            messageId: "msg-1",
+            withdrawn: false,
+            item: null,
+            reason,
+            error: null,
+          },
+        }),
+      ).toMatchObject({ payload: { withdrawn: false, reason } });
+    }
+
+    expect(
+      SessionInboundMessageSchema.parse({
+        type: "agent.queue.promote.request",
+        agentId: "agent-1",
+        messageId: "msg-1",
+        activeTurnBehavior: "steer",
+        requestId: "req-promote",
+      }),
+    ).toMatchObject({ activeTurnBehavior: "steer" });
+
+    expect(
+      SessionInboundMessageSchema.safeParse({
+        type: "agent.queue.promote.request",
+        agentId: "agent-1",
+        messageId: "msg-1",
+        activeTurnBehavior: "queue",
+        requestId: "req-promote",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SessionOutboundMessageSchema.parse({
+        type: "agent.queue.promote.response",
+        payload: {
+          requestId: "req-promote",
+          agentId: "agent-1",
+          messageId: "msg-1",
+          promoted: true,
+          reason: null,
+          error: null,
+        },
+      }),
+    ).toMatchObject({ payload: { promoted: true } });
   });
 
-  it("carries the expected revision on queue mutations", () => {
-    const base = {
-      type: "agent.queue.delete.request",
-      requestId: "req-1",
-      agentId: "agent-1",
-      expectedRevision: 7,
-    };
-    expect(() => AgentQueueMutationRequestSchema.parse(base)).not.toThrow();
-    expect(() =>
-      AgentQueueMutationRequestSchema.parse({ ...base, expectedRevision: -1 }),
-    ).toThrow();
-  });
-});
+  test("accepts synced queue updates and excludes agent.queue.update from session events", () => {
+    expect(AgentQueueCollection).toMatchObject({
+      kind: "collection",
+      prefix: "agent.queue",
+      requestType: "agent.queue.sync.request",
+      responseType: "agent.queue.sync.response",
+      updateType: "agent.queue.update",
+    });
+    expect(AgentQueueCollection.key({ agentId: "agent-1" })).toBe("agent-1");
+    expect(AgentQueueCollection.itemId(USER_ITEM)).toBe("msg-1");
+    expect(AgentQueueCollection.compare?.(AGENT_ITEM, USER_ITEM)).toBeGreaterThan(0);
 
-describe("mixed-version send compatibility", () => {
-  it("keeps a legacy send request on the legacy shape with no queue intent", () => {
-    const legacyRequest = ReleasedSendRequestSchema.parse({
-      type: "send_agent_message_request",
-      requestId: "req-old-client",
-      agentId: "agent-1",
-      text: "keep working",
-    });
-    expect(legacyRequest).toEqual({
-      type: "send_agent_message_request",
-      requestId: "req-old-client",
-      agentId: "agent-1",
-      text: "keep working",
-    });
-  });
+    for (const payload of [
+      {
+        epoch: "epoch-1",
+        prevSeq: 0,
+        seq: 1,
+        event: { upserts: [{ seq: 1, value: USER_ITEM }], removals: [] },
+      },
+      {
+        subscriptionId: "sub-1",
+        epoch: "epoch-1",
+        prevSeq: 1,
+        seq: 2,
+        event: { upserts: [], removals: [{ id: "msg-1", seq: 2 }], meta: { held: true } },
+      },
+    ]) {
+      expect(
+        SessionOutboundMessageSchema.parse({ type: "agent.queue.update", payload }),
+      ).toMatchObject({ payload });
+    }
 
-  it("never lets queue intent ride along on the legacy send request", () => {
-    const parsed = SendAgentMessageRequestSchema.parse({
-      type: "send_agent_message_request",
-      requestId: "req-new-client",
-      agentId: "agent-1",
-      text: "replace the turn",
-      activeTurnBehavior: "steer",
-    });
-    const legacyView = ReleasedSendRequestSchema.parse(parsed);
-    expect("activeTurnBehavior" in legacyView).toBe(false);
-    expect(Object.keys(legacyView)).not.toContain("intent");
+    expect(SessionEventSubscriptionSchema.safeParse("agent.queue.update").success).toBe(false);
   });
 
-  it("gates the queue on an optional feature flag an old daemon never sets", () => {
-    const oldDaemon = ServerInfoStatusPayloadSchema.parse({
-      status: "server_info",
-      protocolVersion: 1,
-      serverId: "server-1",
-    });
-    expect(oldDaemon.features?.durableAgentQueueV1).toBeUndefined();
+  test("keeps send_agent_message_response.messageId and server_info.features.agentMessageQueue optional", () => {
+    expect(
+      SendAgentMessageResponseMessageSchema.parse({
+        type: "send_agent_message_response",
+        payload: {
+          requestId: "req-1",
+          agentId: "agent-1",
+          accepted: true,
+          deliveryStatus: "queued",
+          messageId: "msg-1",
+          error: null,
+        },
+      }).payload.messageId,
+    ).toBe("msg-1");
 
-    const newDaemon = ServerInfoStatusPayloadSchema.parse({
-      status: "server_info",
-      protocolVersion: 1,
-      serverId: "server-1",
-      features: { durableAgentQueueV1: true },
-    });
-    expect(newDaemon.features?.durableAgentQueueV1).toBe(true);
-    // A daemon without the flag must never receive the new enum, so a client
-    // that sees it absent must not send any agent.queue.* message at all.
-    expect(oldDaemon.features?.durableAgentQueueV1 === true).toBe(false);
-  });
+    expect(
+      SendAgentMessageResponseMessageSchema.parse({
+        type: "send_agent_message_response",
+        payload: {
+          requestId: "req-1",
+          agentId: "agent-1",
+          accepted: true,
+          error: null,
+        },
+      }).payload.messageId,
+    ).toBeUndefined();
 
-  it("gates the queue broadcast on a client capability old clients do not send", () => {
-    expect(CLIENT_CAPS.durableAgentQueue).toBe("durable_agent_queue");
+    expect(
+      ServerInfoStatusPayloadSchema.parse({
+        status: "server_info",
+        serverId: "server-1",
+        features: {},
+      }).features?.agentMessageQueue,
+    ).toBeUndefined();
   });
 });

@@ -94,9 +94,13 @@ export function ArtifactFeed({
     return (
       <View style={styles.emptyState} testID="artifact-feed-offline">
         <ThemedArtifactKindIcon kind="html" size={22} uniProps={mutedIconMapping} />
-        <Text style={styles.emptyTitle}>{t("agentPanel.states.offline") || "Offline"}</Text>
+        <Text style={styles.emptyTitle}>
+          {t("agentPanel.states.offline", { defaultValue: "Offline" })}
+        </Text>
         <Text style={styles.emptyDescription}>
-          {t("agentPanel.states.offlineDescription") || "Cannot connect to the host."}
+          {t("agentPanel.states.offlineDescription", {
+            defaultValue: "Cannot connect to the host.",
+          })}
         </Text>
       </View>
     );

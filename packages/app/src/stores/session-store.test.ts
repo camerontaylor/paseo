@@ -1,26 +1,11 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
-vi.mock("@react-native-async-storage/async-storage", () => {
-  const storage = new Map<string, string>();
-  return {
-    default: {
-      getItem: vi.fn(async (key: string) => storage.get(key) ?? null),
-      setItem: vi.fn(async (key: string, value: string) => {
-        storage.set(key, value);
-      }),
-      removeItem: vi.fn(async (key: string) => {
-        storage.delete(key);
-      }),
-    },
-  };
-});
+import { afterEach, describe, expect, it } from "vitest";
 
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import type { AgentQueueSnapshot, WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
-import { useQueueOutboxStore } from "./queue-outbox-store";
+import type { WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
 
 import {
   normalizeWorkspaceDescriptor,
+  selectAgentLoadingWait,
   selectAgentSentMessages,
   selectAgentTurnPresentation,
   selectAgentTimelineState,
@@ -327,6 +312,44 @@ describe("agent timeline state", () => {
       phase: "idle",
       cancellationRequestId: null,
     });
+  });
+});
+
+describe("what a loading agent pane waits on", () => {
+  const session = () => useSessionStore.getState().sessions["test-server"];
+  const wait = (agentId = "agent-1") => selectAgentLoadingWait(session(), agentId);
+
+  it("waits on the cache for an agent until the cached directory is read", () => {
+    initializeTestSession();
+
+    expect(wait()).toEqual({ waitingFor: "agent", source: "cache" });
+  });
+
+  it("waits on the host for an agent the cached directory did not have", () => {
+    initializeTestSession();
+    useSessionStore.getState().markCachedDirectoryRestored("test-server");
+
+    expect(wait()).toEqual({ waitingFor: "agent", source: "host" });
+  });
+
+  it("waits on the history cache for a cached agent once the directory is read", () => {
+    initializeTestSession();
+    useSessionStore
+      .getState()
+      .setAgents("test-server", new Map([["agent-1", createTestAgent("agent-1")]]));
+    useSessionStore.getState().markCachedDirectoryRestored("test-server");
+
+    expect(wait()).toEqual({ waitingFor: "history", source: "cache" });
+  });
+
+  it("waits on the host for history the cache did not have", () => {
+    initializeTestSession();
+    useSessionStore
+      .getState()
+      .setAgents("test-server", new Map([["agent-1", createTestAgent("agent-1")]]));
+    useSessionStore.getState().markCachedTimelineRestored("test-server", "agent-1");
+
+    expect(wait()).toEqual({ waitingFor: "history", source: "host" });
   });
 });
 
@@ -866,129 +889,34 @@ describe("removeWorkspace", () => {
   });
 });
 
-describe("durable agent queue snapshots", () => {
-  const agentId = "agent-1";
-
-  function queueSnapshot(overrides: Partial<AgentQueueSnapshot> = {}): AgentQueueSnapshot {
-    return {
-      agentId,
-      revision: 1,
-      items: [
-        {
-          id: "item-1",
-          text: "first",
-          intent: "queue",
-          deliveryState: "pending",
-          attempts: 0,
-          createdAt: "2026-01-01T00:00:00.000Z",
-        },
-      ],
-      ...overrides,
-    };
-  }
-
-  function seedOutboxEntry(itemId: string): void {
-    useQueueOutboxStore.getState().add({
-      serverId: "test-server",
-      agentId,
-      itemId,
-      text: "not acked yet",
-      intent: "queue",
-      images: [],
-      attachments: [],
-      composerAttachments: [],
-    });
-  }
-
-  beforeAll(async () => {
-    // Persist rehydration resolves after import and would otherwise replace
-    // entries added before it landed.
-    await useQueueOutboxStore.persist.rehydrate();
-  });
-
-  afterEach(() => {
-    for (const itemId of Object.keys(useQueueOutboxStore.getState().entries)) {
-      useQueueOutboxStore.getState().remove(itemId);
-    }
-  });
-
-  it("applies a snapshot as queue rows and records the revision", () => {
+describe("setAgentOverlay", () => {
+  it("rolls back cleanly when an overlaid agent moves from agentDetails to agents mid-write", () => {
+    const store = useSessionStore.getState();
     initializeTestSession();
+    const initial = { ...createTestAgent("agent-1"), thinkingOptionId: "low" };
+    store.setAgentDetails("test-server", new Map([["agent-1", initial]]));
 
-    useSessionStore.getState().applyAgentQueueSnapshot("test-server", queueSnapshot());
-
-    const session = useSessionStore.getState().sessions["test-server"];
-    expect(session?.queuedMessageRevisions.get(agentId)).toBe(1);
-    expect(session?.queuedMessages.get(agentId)).toEqual([
-      {
-        id: "item-1",
-        text: "first",
-        attachments: [],
-        deliveryState: "pending",
-        lastError: undefined,
-      },
-    ]);
-  });
-
-  it("re-appends an un-acked outbox row a snapshot would erase", () => {
-    initializeTestSession();
-    seedOutboxEntry("pending-1");
-
-    useSessionStore.getState().applyAgentQueueSnapshot("test-server", queueSnapshot());
-
-    const rows = useSessionStore.getState().sessions["test-server"]?.queuedMessages.get(agentId);
-    expect(rows?.map((row) => [row.id, row.syncState])).toEqual([
-      ["item-1", undefined],
-      ["pending-1", "pending"],
-    ]);
-  });
-
-  it("marks a re-appended row failed when its entry exhausted the retries", () => {
-    initializeTestSession();
-    seedOutboxEntry("pending-1");
-    useQueueOutboxStore.getState().bumpAttempts("pending-1");
-    useQueueOutboxStore.getState().markFailed("pending-1");
-
-    useSessionStore.getState().applyAgentQueueSnapshot("test-server", queueSnapshot());
-
-    const rows = useSessionStore.getState().sessions["test-server"]?.queuedMessages.get(agentId);
-    expect(rows?.at(-1)).toMatchObject({ id: "pending-1", syncState: "failed" });
-  });
-
-  it("drops a snapshot that is older than the applied revision", () => {
-    initializeTestSession();
-
-    useSessionStore
-      .getState()
-      .applyAgentQueueSnapshot("test-server", queueSnapshot({ revision: 4 }));
-    useSessionStore
-      .getState()
-      .applyAgentQueueSnapshot("test-server", queueSnapshot({ revision: 3 }));
-
-    const session = useSessionStore.getState().sessions["test-server"];
-    expect(session?.queuedMessageRevisions.get(agentId)).toBe(4);
-    expect(session?.queuedMessages.get(agentId)?.[0]?.id).toBe("item-1");
-  });
-
-  it("never creates a submitted timeline row: snapshots only touch the queue", () => {
-    initializeTestSession();
-
-    useSessionStore.getState().applyAgentQueueSnapshot("test-server", queueSnapshot());
-
-    const timeline = selectAgentTimelineState(
-      useSessionStore.getState().sessions["test-server"],
-      agentId,
-    );
-    expect(timeline.status).toBe("cold");
+    // User edits thinking while the agent is only in agentDetails.
+    store.setAgentOverlay("test-server", "agent-1", (agent) => ({
+      ...agent,
+      thinkingOptionId: "high",
+    }));
     expect(
-      useSessionStore.getState().sessions["test-server"]?.agentStreamTail.get(agentId),
-    ).toBeUndefined();
-  });
+      useSessionStore.getState().sessions["test-server"]?.agentDetails.get("agent-1")
+        ?.thinkingOptionId,
+    ).toBe("high");
 
-  it("is a no-op without a session, leaving local queues to their own meaning", () => {
-    useSessionStore.getState().applyAgentQueueSnapshot("test-server", queueSnapshot());
+    // Directory accept promotes the agent into `agents`, then clears `agentDetails`.
+    store.setAgents("test-server", new Map([["agent-1", initial]]));
+    store.setAgentDetails("test-server", new Map());
+    expect(
+      useSessionStore.getState().sessions["test-server"]?.agents.get("agent-1")?.thinkingOptionId,
+    ).toBe("high");
 
-    expect(useSessionStore.getState().sessions["test-server"]).toBeUndefined();
-    expect(Object.keys(useQueueOutboxStore.getState().entries).length).toBe(0);
+    // Write fails -> clearing the overlay rolls `agents` back to the daemon value ("low").
+    store.setAgentOverlay("test-server", "agent-1", null);
+    expect(
+      useSessionStore.getState().sessions["test-server"]?.agents.get("agent-1")?.thinkingOptionId,
+    ).toBe("low");
   });
 });

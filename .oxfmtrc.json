@@ -16,6 +16,7 @@
     "**/*.gen.ts",
     "**/*.gen.tsx",
     "fork/**/*.md",
+    "**/*.icon/**",
     "packages/react-native-enriched-markdown/**"
   ]
 }

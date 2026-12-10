@@ -26,6 +26,8 @@ export interface ProviderSelectionModelRow {
   isDefault?: boolean;
   /** Provider whose icon this row shows; differs from `provider` for provider accounts. */
   iconProviderId?: string;
+  /** A previous release, folded behind the current models. */
+  legacy?: boolean;
 }
 
 function buildModelRowKey(provider: string, modelId: string): string {
@@ -43,6 +45,8 @@ export interface ProviderSelectorProvider {
   /** Builtin provider this account extends; drives grouping and the row icon. */
   baseProviderId?: string;
   modelSelection: ProviderModelSelection;
+  /** User-picked model IDs, in display order. Absent means the user picked none. */
+  shownModels?: readonly string[];
 }
 
 /** The provider whose icon represents `providerId` — an account borrows its base provider's icon. */
@@ -82,6 +86,7 @@ function buildModelRows(
     modelLabel: model.label,
     description: model.description ?? model.id,
     isDefault: model.isDefault,
+    ...(model.legacy ? { legacy: true } : {}),
   }));
 }
 
@@ -184,6 +189,7 @@ export function buildSelectorProvider(
     label,
     baseProviderId: entry.baseProviderId,
     modelSelection: buildEntryModelSelection(entry, label, isConnected, entry.baseProviderId),
+    ...(entry.shownModels ? { shownModels: entry.shownModels } : {}),
   };
 }
 

@@ -143,6 +143,7 @@ export function extractTimestamps(record: StoredAgentRecord): {
   background?: boolean;
   artifacts?: StoredAgentRecord["artifacts"];
   companionEntries?: StoredAgentRecord["companionEntries"];
+  internal?: boolean;
 } {
   return {
     createdAt: new Date(record.createdAt),
@@ -155,6 +156,7 @@ export function extractTimestamps(record: StoredAgentRecord): {
     background: record.background,
     artifacts: record.artifacts,
     companionEntries: record.companionEntries,
+    internal: record.internal,
   };
 }
 

@@ -1023,9 +1023,9 @@ lines.on("line", (line) => {
     }
   });
 
-  it("still reports initialization failures for workspace-only global discovery", async () => {
+  it("short-circuits workspace-only global discovery with zero spawns", async () => {
     let unavailable = false;
-    const { connector } = connectorHarness({
+    const harness = connectorHarness({
       handleRequest(instance, request) {
         if (unavailable && request.method === "initialize") {
           instance.reject(request, "Bridge unavailable");
@@ -1037,20 +1037,23 @@ lines.on("line", (line) => {
     const registration = runAcpProvider({
       id: "workspace-acp",
       label: "Workspace ACP",
-      connector,
+      connector: harness.connector,
       acpOptions: { workspaceOnlyCatalog: true },
     });
+    expect(registration.getCatalogCacheKey).toBeUndefined();
     const connection = await registration.connect({ versions: [1], capabilities: [] });
     const events: ProviderEvent[] = [];
     connection.onEvent((event) => events.push(event));
     try {
       unavailable = true;
+      const spawnsBefore = harness.instances.length;
       await connection.send({ type: "catalog", requestId: "global" });
-      expect(await waitForEvent(events, (event) => event.type === "request.failed")).toMatchObject({
+      expect(await waitForEvent(events, (event) => event.type === "catalog")).toEqual({
+        type: "catalog",
         requestId: "global",
-        error: { message: expect.stringContaining("Bridge unavailable") },
+        catalog: { models: [], modes: [] },
       });
-      expect(events.some((event) => event.type === "catalog")).toBe(false);
+      expect(harness.instances.length).toBe(spawnsBefore);
     } finally {
       await connection.close();
     }
@@ -1453,7 +1456,6 @@ lines.on("line", (line) => {
       capabilities: ["prompt.message"],
     });
     expect(harness.instances).toHaveLength(1);
-    expect(harness.instances[0]).toMatchObject({ readsCanceled: true, writesClosed: true });
 
     const events: ProviderEvent[] = [];
     connection.onEvent((event) => events.push(event));
@@ -1462,6 +1464,7 @@ lines.on("line", (line) => {
     await connection.close();
 
     expect(harness.instances).toHaveLength(2);
+    expect(harness.instances[0]).toMatchObject({ readsCanceled: true, writesClosed: true });
     expect(harness.instances[1]).toMatchObject({ readsCanceled: true, writesClosed: true });
   });
 
@@ -5074,7 +5077,7 @@ lines.on("line", (line) => {
           event.turnId === "acp-vendor:peer-18" &&
           event.state === "canceled",
       );
-      expect(ended).toMatchObject({ error: { message: "Canceled by Paseo" } });
+      expect(ended).toMatchObject({ state: "canceled" });
 
       // Prompts are admitted again instead of waiting on the abandoned turn.
       await connection.send(promptInput("after-cancel"));
@@ -5231,10 +5234,8 @@ lines.on("line", (line) => {
         event.state !== "started",
     );
     // The peer turn keeps running on the agent's side: Paseo stopped watching, it did not fail.
-    expect(terminal).toMatchObject({
-      state: "canceled",
-      error: { message: "Session closed by Paseo" },
-    });
+    // A canceled turn carries no error; only a failed turn does.
+    expect(terminal).toMatchObject({ state: "canceled" });
   });
 
   it("follows session/list cursors up to the requested limit", async () => {
@@ -5283,8 +5284,9 @@ lines.on("line", (line) => {
       expect(
         listed.type === "sessions" ? listed.sessions.map((session) => session.title) : [],
       ).toEqual(["One", "Two", "Three"]);
-      // The requested limit was reached on the second page, so the third is never fetched.
-      expect(cursors).toEqual([undefined, "page-2"]);
+      // The requested limit was reached on the second page, but the scan still follows the
+      // remaining cursors so recency ordering is chosen from the whole bounded scan.
+      expect(cursors).toEqual([undefined, "page-2", "page-3"]);
     } finally {
       await connection.close();
     }
@@ -5923,7 +5925,8 @@ it("sends extension requests from discovery and configure and preserves JSON-RPC
         (event) => event.type === "catalog" || event.type === "request.failed",
       ),
     ).toMatchObject({ type: "catalog", catalog: { defaultModel: "vendor-model" } });
-    expect(instances[1].requests).toContainEqual(
+    // The catalog reuses the warm capability probe, so it runs on the first instance.
+    expect(instances[0].requests).toContainEqual(
       expect.objectContaining({
         method: "_example/catalog",
         params: { scope: "all" },
@@ -5938,7 +5941,7 @@ it("sends extension requests from discovery and configure and preserves JSON-RPC
         (event) => event.type === "session.ready" || event.type === "request.failed",
       ),
     ).toMatchObject({ type: "session.ready" });
-    expect(instances[2].requests).toContainEqual(
+    expect(instances[1].requests).toContainEqual(
       expect.objectContaining({
         method: "_example/select",
         params: { model: "vendor-model" },

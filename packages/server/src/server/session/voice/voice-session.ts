@@ -669,6 +669,7 @@ export class VoiceSession {
       this.unregisterVoiceSpeakHandler?.(agentId, this.voiceModeGeneration);
       this.unregisterVoiceCallerContext?.(agentId, this.voiceModeGeneration);
     }
+
     this.voiceModeAgentId = null;
     this.voiceModeAttachmentId = null;
     this.voiceModeGeneration = null;

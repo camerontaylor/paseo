@@ -89,16 +89,15 @@ export async function expectWorkspaceHeader(
     timeout: 30_000,
   });
   if (input.subtitle !== undefined) {
+    const subtitle = input.subtitle;
     const subtitleLocator = page.getByTestId("workspace-header-subtitle").filter({ visible: true });
     const branchesLocator = page.getByTestId("workspace-header-branches").filter({ visible: true });
-    await expect(subtitleLocator.first().or(branchesLocator.first())).toBeVisible({
-      timeout: 30_000,
-    });
-    if ((await subtitleLocator.count()) > 0) {
-      await expect(subtitleLocator.first()).toHaveText(input.subtitle, {
-        timeout: 30_000,
-      });
-    }
+    // A wide git checkout swaps the project name for the branch pair once its git info arrives,
+    // so accept either one, including a swap that lands between two checks.
+    await expect(async () => {
+      if ((await branchesLocator.count()) > 0) return;
+      await expect(subtitleLocator.first()).toHaveText(subtitle, { timeout: 1_000 });
+    }).toPass({ timeout: 30_000 });
   }
   if (input.branch !== undefined) {
     const branchLocator = page
@@ -192,8 +191,11 @@ export async function expectHostConnectingOrOffline(
   page: Page,
   options?: { timeout?: number },
 ): Promise<void> {
+  // A host that is still connecting shows the workspace loading state; one that failed says so.
   await expect(
-    page.getByText(/^Connecting$|localhost is offline|Cannot reach localhost/i),
+    page
+      .getByTestId("workspace-loading")
+      .or(page.getByText(/localhost is offline|Cannot reach localhost/i)),
   ).toBeVisible({ timeout: options?.timeout ?? 30_000 });
 }
 
