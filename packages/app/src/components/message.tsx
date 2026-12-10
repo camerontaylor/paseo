@@ -72,7 +72,7 @@ import Plus from "lucide-react-native/icons/plus";
 import Scissors from "lucide-react-native/icons/scissors";
 import TriangleAlertIcon from "lucide-react-native/icons/triangle-alert";
 import XCircle from "lucide-react-native/icons/circle-x";
-import HelpCircle from "lucide-react-native/icons/help-circle";
+import HelpCircle from "lucide-react-native/icons/circle-question-mark";
 import Pin from "lucide-react-native/icons/pin";
 import type { ComponentType, ReactNode } from "react";
 import * as React from "react";

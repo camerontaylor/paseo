@@ -28,7 +28,7 @@ import Maximize from "lucide-react-native/icons/maximize";
 import Minimize from "lucide-react-native/icons/minimize";
 import Plus from "lucide-react-native/icons/plus";
 import X from "lucide-react-native/icons/x";
-import History from "lucide-react-native/icons/history";
+import History from "lucide-react-native/icons/rotate-ccw-clock";
 import Search from "lucide-react-native/icons/search";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import Animated from "react-native-reanimated";
