@@ -4003,12 +4003,16 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       // Upstream #14538: a session closed mid-turn used to leave the turn unsettled, so the
       // manager waited on a turn no provider would ever answer.
       this.synthesizeCanceledToolCalls();
-      this.finishTurn(abandonedTurnId, {
-        type: "turn_failed",
-        provider: this.provider,
-        error: `${this.provider} session is closed`,
-        turnId: abandonedTurnId,
-      });
+      this.finishTurn(
+        abandonedTurnId,
+        {
+          type: "turn_failed",
+          provider: this.provider,
+          error: `${this.provider} session is closed`,
+          turnId: abandonedTurnId,
+        },
+        { duringClose: true },
+      );
     }
     this.activeTurn?.resolveSettled();
     this.activeTurn = null;
@@ -5046,13 +5050,19 @@ export class ACPAgentSession implements AgentSession, ACPClient {
    * - anything else is a terminal from an earlier generation and is dropped
    *   instead of clearing a reserved or running successor.
    *
-   * After close nothing is emitted and no state moves.
+   * After close nothing is emitted and no state moves, except for `close()`'s own
+   * settlement of the turn it abandons (`duringClose`).
    */
   protected finishTurn(
     turnId: string,
     event: Extract<AgentStreamEvent, { type: "turn_completed" | "turn_failed" | "turn_canceled" }>,
+    options?: { readonly duringClose?: boolean },
   ): void {
-    if (this.closed) {
+    // `close()` is the one caller that settles a turn after the session is already
+    // marked closed: it has to refuse new turns before it emits, because subscribers
+    // run synchronously on that event. Everything else arriving after close is a late
+    // settlement and stays dropped.
+    if (this.closed && options?.duringClose !== true) {
       return;
     }
 

@@ -5029,6 +5029,46 @@ describe("ACPAgentSession", () => {
     expect(asInternals<ACPSessionInternals>(session).activeForegroundTurnId).toBeNull();
   }, 3_000);
 
+  // Upstream #14538. The fork's stop boundary makes finishTurn drop terminals once the
+  // session is closed, and close() marks itself closed before it settles, so this turn
+  // only reaches subscribers through the close path's explicit opt-in.
+  test("close() settles an active turn before shutting down", async () => {
+    const agent = await connectInMemoryACPAgent(fakeACPAgent(() => new Promise(() => {})));
+    const session = createSession();
+    const events: AgentStreamEvent[] = [];
+    let startDuringClose: Promise<string> | undefined;
+    const tryStart = async (): Promise<string> => {
+      try {
+        await session.startTurn("during close");
+        return "started";
+      } catch (error) {
+        return String(error);
+      }
+    };
+    session.subscribe((event) => {
+      events.push(event);
+      if (event.type === "turn_failed") {
+        startDuringClose = tryStart();
+      }
+    });
+    asInternals<ACPSessionInternals>(session).sessionId = agent.sessionId;
+    asInternals<ACPSessionInternals>(session).connection = agent.connection;
+
+    const { turnId } = await session.startTurn("hello");
+    await session.close();
+
+    expect(await startDuringClose).toContain("session is closed");
+
+    expect(terminalEvents(events)).toEqual([
+      expect.objectContaining({
+        type: "turn_failed",
+        error: expect.stringContaining("session is closed"),
+        turnId,
+      }),
+    ]);
+    expect(asInternals<ACPSessionInternals>(session).activeForegroundTurnId).toBeNull();
+  }, 3_000);
+
   test("a turn answered just before its ACP transport closes still completes", async () => {
     const agent = await connectInMemoryACPAgent(
       fakeACPAgent(async () => ({ stopReason: "end_turn" })),
