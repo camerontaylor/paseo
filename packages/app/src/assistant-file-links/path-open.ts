@@ -68,6 +68,7 @@ export async function resolveInlinePathDestination(input: {
     getDirectorySuggestions: GetDirectorySuggestions;
   } | null;
   resolveRelativeFiles?: boolean;
+  preserveResolvedFilePath?: boolean;
 }): Promise<InlinePathDestination | null> {
   const { target, workspaceRoot, client } = input;
   const normalizeOptions = { sourceCwd: input.sourceCwd ?? workspaceRoot, workspaceRoot };
@@ -94,27 +95,60 @@ export async function resolveInlinePathDestination(input: {
   const resolved = normalizeInlinePathTarget(resolvedTarget.path, normalizeOptions);
   if (!resolved || "error" in resolved || !resolved.file) return null;
   const location = normalizeWorkspaceFileLocation({
-    path: resolved.file,
+    path: input.preserveResolvedFilePath ? resolvedTarget.path : resolved.file,
     lineStart: resolvedTarget.lineStart,
     lineEnd: resolvedTarget.lineEnd,
   });
   return location ? { kind: "file", location } : null;
 }
 
-export function createInlinePathOpener(input: {
+interface InlinePathOpenerInput {
+  pendingOpens?: "latest" | "all";
   workspaceRoot: string;
   sourceCwd?: string;
   onError?: (error: "pathUnavailable" | "outsideWorkspaceDirectory" | null) => void;
   client: (PathOpenInput["client"] & { getDirectorySuggestions?: GetDirectorySuggestions }) | null;
   resolveRelativeFiles?: boolean;
+  preserveResolvedFilePath?: boolean;
   openFile: (location: WorkspaceFileLocation, disposition: OpenFileDisposition) => void;
   openDirectory: (path: string) => void;
   openOutsideDirectory: (path: string) => void;
-}) {
+}
+
+/** A relative file the workspace does not hold may still exist under a nested project. */
+async function resolveOpenTarget(
+  input: InlinePathOpenerInput,
+  target: InlinePathTarget,
+): Promise<InlinePathTarget> {
+  if (!input.resolveRelativeFiles || !input.client?.getDirectorySuggestions) return target;
+  return await resolveMissingNestedRelativeFile({
+    target,
+    workspaceRoot: input.workspaceRoot,
+    getDirectorySuggestions: input.client.getDirectorySuggestions.bind(input.client),
+  });
+}
+
+/** Null when the resolved path is not a file this workspace can open. */
+function resolveOpenLocation(
+  input: InlinePathOpenerInput,
+  resolvedTarget: InlinePathTarget,
+  normalizeOptions: { sourceCwd: string; workspaceRoot: string },
+): WorkspaceFileLocation | null {
+  const resolved = normalizeInlinePathTarget(resolvedTarget.path, normalizeOptions);
+  if (!resolved || "error" in resolved || !resolved.file) return null;
+  return normalizeWorkspaceFileLocation({
+    path: input.preserveResolvedFilePath ? resolvedTarget.path : resolved.file,
+    lineStart: resolvedTarget.lineStart,
+    lineEnd: resolvedTarget.lineEnd,
+  });
+}
+
+export function createInlinePathOpener(input: InlinePathOpenerInput) {
   let generation = 0;
   return {
     async open(target: InlinePathTarget, disposition: OpenFileDisposition) {
-      const ownGeneration = ++generation;
+      if (input.pendingOpens !== "all") generation += 1;
+      const ownGeneration = generation;
       const normalizeOptions = {
         sourceCwd: input.sourceCwd ?? input.workspaceRoot,
         workspaceRoot: input.workspaceRoot,
@@ -141,22 +175,9 @@ export function createInlinePathOpener(input: {
       } else if (destination.kind === "outsideDirectory") {
         input.openOutsideDirectory(destination.directoryPath);
       } else if (normalized.file) {
-        const resolvedTarget =
-          input.resolveRelativeFiles && input.client?.getDirectorySuggestions
-            ? await resolveMissingNestedRelativeFile({
-                target,
-                workspaceRoot: input.workspaceRoot,
-                getDirectorySuggestions: input.client.getDirectorySuggestions.bind(input.client),
-              })
-            : target;
+        const resolvedTarget = await resolveOpenTarget(input, target);
         if (ownGeneration !== generation) return;
-        const resolved = normalizeInlinePathTarget(resolvedTarget.path, normalizeOptions);
-        if (!resolved || "error" in resolved || !resolved.file) return;
-        const location = normalizeWorkspaceFileLocation({
-          path: resolved.file,
-          lineStart: resolvedTarget.lineStart,
-          lineEnd: resolvedTarget.lineEnd,
-        });
+        const location = resolveOpenLocation(input, resolvedTarget, normalizeOptions);
         if (location) input.openFile(location, disposition);
       }
     },

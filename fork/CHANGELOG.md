@@ -8,7 +8,67 @@ record fork-only decisions and releases. See
 
 Remove side conversations from the fork. Layout restore drops saved side
 conversation tabs, and the daemon returns a correlated error for older clients
-that still request a side conversation.
+that still request a side conversation. The wire shims that keep older frames
+parsing are dated: remove after 2027-06-01.
+
+## 0.22.4 base decision — 2026-12-26
+
+Merge upstream `v0.22.4` (`ac5c2cdf1`) into committed custom `1afeefe6b`; merge base
+`2373f8ad8`. 118 conflicted files, 250 hunks.
+
+**Carries upstream has taken over, now deleted from the fork:**
+
+- The permission-notice grace period. Upstream's #12625 is the same behaviour, and #13335
+  renamed `agent/finish-subscriptions/` to `agent/agent-subscriptions/`, so the fork's
+  `observation.ts`, `observation-stream.ts` and `observation-buffer.ts` edits go with it.
+  `public-docs/plugins/hooks.md` went the same way: its paragraph is now in
+  `public-docs/reference/plugins.md`, upstream's own words.
+- Recently closed tabs. #13152 ships reopen (`Cmd/Ctrl+Shift+T`), an undo toast and
+  archived agents in the + menu, so `workspace-recent-agents-menu.tsx`,
+  `workspace-tabs/recently-closed.ts` and the `workspace.tabs.actions.recentlyClosed`
+  key in all nine locales are gone.
+- The force-stop ledger. #12505 landed it upstream; only the fork's position and its
+  `pendingReplacement` reset differed, so `cancelRun` is upstream's now.
+- Android Markdown table selection. #13466 made cells selectable through a shared
+  `createSelectionActionModeCallback`, which also carries copy and copy-as-Markdown, so
+  the fork's hand-rolled `ActionMode.Callback` in `TableContainerView.kt` is deleted.
+  Its `copyTable()` helpers stay for the non-selectable long-press menu.
+- `forceSettleTimedOutRun`. Both sides extracted the same helper; the fork's copy is kept
+  because it logs the ACP session id, and upstream's duplicate is removed.
+
+**Reworked instead of carried:**
+
+- `pendingReplacement` became upstream's `pendingTurnClaim` (`"replacement" |
+  "queued_follow_up" | null`). The fork's `pendingProviderWork`, which tracks work the
+  vendor started, is orthogonal and rides beside it: busy checks read
+  `pendingTurnClaim !== "replacement" && !pendingProviderWork`, and the idle transition in
+  `onPendingProviderWork` reads `!pendingTurnClaim`, since a queued follow-up is also
+  unfinished work.
+- Paseo MCP wiring left `prepareSessionConfig` for upstream's `resolveSessionToolSupport`
+  and `paseoToolsDelivery`. The fork keeps `stripVoiceModeSystemPrompt` and the
+  `VOICE_AVAILABLE_INSTRUCTION` append there; `voiceActive` and
+  `withRuntimePaseoMcpServer` are gone from that method.
+- The status pulse. Upstream deleted the 2130-line `sidebar-workspace-list.tsx` (#13459)
+  and made sidebar sections pure projection data, so the project-header pulse is now a
+  `statusEnteredAt` on the projection's icon mark, aggregated from the workspaces that put
+  the project in its status. Row pulses still read the descriptor.
+- The project pull-request browser hangs off the new group header's trailing actions,
+  resolving its host the same way the `+` button does and appearing only where that host
+  can hold worktrees. `useSidebarProjectStatus` is deleted: the projection computes the
+  aggregate itself.
+- `speak` keeps the fork's detach outcome ("Voice is not attached. Continue in the chat.")
+  inside upstream's progress-notification timer.
+- `voice-permission-policy.ts` was deleted by the merge without a conflict and is
+  restored, with its test, rather than inlined.
+
+**Dropped from upstream:** `session/voice/voice-mode-restore.test.ts`. It covers the
+reload-based voice mode the fork replaced with attach/detach, and imports
+`buildVoiceModeSystemPrompt`, which the fork removed.
+
+**Also in this cycle:** upstream #14538 (an ACP session closed mid-turn now settles that
+turn instead of leaving the manager waiting), dates on the six
+`COMPAT(sideConversations)` shims, and the agent operating policy in `CLAUDE.md` now
+names durable subscriptions, because 0.22.0 removed `notifyOnFinish`.
 
 ## 0.20.3 base decision — 2026-12-10
 

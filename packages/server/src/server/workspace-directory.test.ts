@@ -23,6 +23,16 @@ import type { ProviderSubagentWorkspaceActivity } from "./workspace-directory.js
 
 const NOW = "2026-03-01T12:00:00.000Z";
 
+function projectRegistry(projects: PersistedProjectRecord[], reads?: string[]) {
+  return {
+    list: async () => projects,
+    get: async (id: string) => {
+      reads?.push(id);
+      return projects.find((project) => project.projectId === id) ?? null;
+    },
+  };
+}
+
 class WorkspaceStatus {
   private readonly project: PersistedProjectRecord = {
     projectId: "project-1",
@@ -82,7 +92,7 @@ class WorkspaceStatus {
   private readonly directory = new WorkspaceDirectory({
     getArchivingAt: () => null,
     logger: createTestLogger(),
-    projectRegistry: { list: async () => [this.project] },
+    projectRegistry: projectRegistry([this.project]),
     workspaceRegistry: {
       listActive: async () => this.workspaces.filter((w) => !w.archivedAt),
       get: async (id) => this.workspaces.find((w) => w.workspaceId === id) ?? null,
@@ -147,6 +157,18 @@ class WorkspaceStatus {
 
   hasSiblingWorkspaceSameCwd(): void {
     this.workspaces.push(this.sameCwdWorkspace);
+  }
+
+  archiveWorkspace(): void {
+    this.workspaces[0] = { ...this.workspace, archivedAt: NOW };
+  }
+
+  unarchiveWorkspace(): void {
+    this.workspaces[0] = this.workspace;
+  }
+
+  removeAgents(): void {
+    this.agents.length = 0;
   }
 
   // A root agent owned by a specific workspace, even though both same-cwd
@@ -267,6 +289,14 @@ class WorkspaceStatus {
     });
   }
 
+  async waitingOn(): Promise<number | undefined> {
+    return (await this.workspaceDescriptor()).waitingOn;
+  }
+
+  async heartbeatCount(): Promise<number | undefined> {
+    return (await this.workspaceDescriptor()).heartbeatCount;
+  }
+
   async workspaceDescriptor(): Promise<WorkspaceDescriptorPayload> {
     const entries = await this.directory.listFetchEntries({
       type: "fetch_workspaces_request",
@@ -289,6 +319,7 @@ interface AgentState {
   requiresAttention?: boolean;
   attentionReason?: AgentSnapshotPayload["attentionReason"];
   backgroundWork?: AgentSnapshotPayload["backgroundWork"];
+  waitingOn?: number;
   background?: boolean;
 }
 
@@ -310,6 +341,7 @@ function createAgent(
     lastUserMessageAt: input.lastUserMessageAt ?? null,
     status: input.status,
     backgroundWork: input.backgroundWork,
+    waitingOn: input.waitingOn,
     capabilities: {
       supportsStreaming: true,
       supportsSessionPersistence: true,
@@ -341,7 +373,7 @@ function createAgent(
 }
 
 describe("WorkspaceDirectory", () => {
-  test("treats background work as running without changing foreground status", async () => {
+  test("treats background work as waiting without changing foreground status", async () => {
     const workspace = new WorkspaceStatus();
     workspace.hasRootAgent({
       id: "root-agent",
@@ -350,7 +382,116 @@ describe("WorkspaceDirectory", () => {
       requiresAttention: true,
       attentionReason: "finished",
     });
+    await expect(workspace.workspaceStatus()).resolves.toBe("waiting");
+  });
+
+  test("an agent that awaits other agents makes its workspace waiting", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({ id: "lead", status: "idle", waitingOn: 3 });
+    await expect(workspace.workspaceStatus()).resolves.toBe("waiting");
+    await expect(workspace.waitingOn()).resolves.toBe(3);
+  });
+
+  test("a workspace's waitingOn is the sum over its agents, a running one included", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({ id: "lead", status: "idle", waitingOn: 2 });
+    workspace.hasRootAgent({ id: "builder", status: "running", waitingOn: 1 });
+    workspace.hasDelegatedAgent({ id: "helper", status: "idle", waitingOn: 4 });
     await expect(workspace.workspaceStatus()).resolves.toBe("running");
+    await expect(workspace.waitingOn()).resolves.toBe(7);
+  });
+
+  test("a background agent and an archived agent add nothing to waitingOn", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({ id: "lead", status: "idle", waitingOn: 1 });
+    workspace.hasRootAgent({ id: "classifier", status: "idle", waitingOn: 5, background: true });
+    workspace.hasRootAgent({
+      id: "archived",
+      status: "idle",
+      waitingOn: 5,
+      archivedAt: "2026-03-01T12:00:00.000Z",
+    });
+    await expect(workspace.waitingOn()).resolves.toBe(1);
+  });
+
+  test("a workspace's heartbeatCount is the sum of its agents' active heartbeats", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({
+      id: "lead",
+      status: "idle",
+      backgroundWork: { count: 2, runningCount: 0, heartbeatCount: 2 },
+      waitingOn: 0,
+    });
+    workspace.hasDelegatedAgent({
+      id: "helper",
+      status: "idle",
+      backgroundWork: { count: 1, runningCount: 0, heartbeatCount: 1 },
+      waitingOn: 0,
+    });
+    await expect(workspace.heartbeatCount()).resolves.toBe(3);
+  });
+
+  test("heartbeats leave a done workspace done and waiting on nothing", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({
+      id: "lead",
+      status: "idle",
+      backgroundWork: { count: 1, runningCount: 0, heartbeatCount: 1 },
+      waitingOn: 0,
+    });
+    await expect(workspace.workspaceStatus()).resolves.toBe("done");
+    await expect(workspace.waitingOn()).resolves.toBe(0);
+    await expect(workspace.heartbeatCount()).resolves.toBe(1);
+  });
+
+  test("a background agent and an archived agent add no heartbeats", async () => {
+    const workspace = new WorkspaceStatus();
+    const heartbeats = { count: 1, runningCount: 0, heartbeatCount: 1 };
+    workspace.hasRootAgent({
+      id: "classifier",
+      status: "idle",
+      backgroundWork: heartbeats,
+      background: true,
+    });
+    workspace.hasRootAgent({
+      id: "archived",
+      status: "idle",
+      backgroundWork: heartbeats,
+      archivedAt: "2026-03-01T12:00:00.000Z",
+    });
+    await expect(workspace.heartbeatCount()).resolves.toBe(0);
+  });
+
+  test("a workspace with nothing to wait on has waitingOn 0", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({ id: "lead", status: "idle", waitingOn: 0 });
+    await expect(workspace.waitingOn()).resolves.toBe(0);
+  });
+
+  test("an older daemon's agents count their counted background work", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({ id: "lead", status: "idle", backgroundWork: { count: 2 } });
+    await expect(workspace.waitingOn()).resolves.toBe(2);
+  });
+
+  test("a running turn outranks background work in the same workspace", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({ id: "waiting-root", status: "idle", backgroundWork: { count: 1 } });
+    workspace.hasRootAgent({ id: "running-root", status: "running" });
+    await expect(workspace.workspaceStatus()).resolves.toBe("running");
+  });
+
+  test("same-workspace subagent with background work contributes waiting to its parent workspace", async () => {
+    const workspace = new WorkspaceStatus();
+
+    workspace.hasRootAgent({ id: "parent-agent", status: "idle" });
+    workspace.hasDelegatedAgent({
+      id: "child-agent",
+      status: "idle",
+      backgroundWork: { count: 1 },
+    });
+
+    await expect(workspace.workspaceStatus()).resolves.toBe("waiting");
   });
   test("keeps the workspace idle when root and delegated agents only have passive background work", async () => {
     const workspace = new WorkspaceStatus();
@@ -662,15 +803,60 @@ describe("WorkspaceDirectory", () => {
   });
 });
 
+describe("WorkspaceDirectory status history", () => {
+  test("a workspace comes back from archive with no status history from before", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({ id: "running-agent", status: "running" });
+    expect((await workspace.workspaceDescriptor()).status).toBe("running");
+
+    workspace.archiveWorkspace();
+    workspace.removeAgents();
+    expect(await workspace.workspaceStatuses()).toEqual({});
+    workspace.unarchiveWorkspace();
+
+    const fresh = await new WorkspaceStatus().workspaceDescriptor();
+    const restored = await workspace.workspaceDescriptor();
+    expect(restored.status).toBe("done");
+    expect(restored.statusEnteredAt).toBe(fresh.statusEnteredAt);
+  });
+});
+
 describe("WorkspaceDirectory empty projects", () => {
+  test("scoped updates keep workspaces with missing or absent projects", async () => {
+    const workspaces = ["missing", "missing", null].map((projectId, index) =>
+      createPersistedWorkspaceRecord({
+        workspaceId: String(index),
+        projectId,
+        cwd: "/workspace/" + index,
+        kind: "directory",
+        displayName: String(index),
+        createdAt: NOW,
+        updatedAt: NOW,
+      }),
+    );
+    const reads: string[] = [];
+    const directory = makeDirectory({ projects: [], workspaces, reads });
+    const result = await directory.buildDescriptorMap({
+      workspaceIds: ["0", "1", "2"],
+      includeGitData: false,
+    });
+    expect([...result.values()].map((item) => item.projectId)).toEqual([
+      "missing",
+      "missing",
+      null,
+    ]);
+    expect(reads).toEqual(["missing"]);
+  });
+
   function makeDirectory(input: {
+    reads?: string[];
     projects: PersistedProjectRecord[];
     workspaces: PersistedWorkspaceRecord[];
   }): WorkspaceDirectory {
     return new WorkspaceDirectory({
       getArchivingAt: () => null,
       logger: createTestLogger(),
-      projectRegistry: { list: async () => input.projects },
+      projectRegistry: projectRegistry(input.projects, input.reads),
       workspaceRegistry: {
         listActive: async () => input.workspaces.filter((w) => !w.archivedAt),
         get: async (id) => input.workspaces.find((w) => w.workspaceId === id) ?? null,
@@ -855,7 +1041,7 @@ describe("WorkspaceDirectory empty projects", () => {
     const directory = new WorkspaceDirectory({
       getArchivingAt: () => null,
       logger: createTestLogger(),
-      projectRegistry: { list: async () => projects },
+      projectRegistry: projectRegistry(projects),
       workspaceRegistry: {
         listActive: async () => workspaces.filter((w) => !w.archivedAt),
         get: async (id) => workspaces.find((w) => w.workspaceId === id) ?? null,
@@ -1024,7 +1210,7 @@ test("Git observation targets exclude archived records without hydrating app des
   const directory = new WorkspaceDirectory({
     getArchivingAt: () => null,
     logger: createTestLogger(),
-    projectRegistry: { list: async () => [project("active"), project("archived", NOW)] },
+    projectRegistry: projectRegistry([project("active"), project("archived", NOW)]),
     workspaceRegistry: {
       get: async () => null,
       listActive: async () => [
@@ -1041,7 +1227,15 @@ test("Git observation targets exclude archived records without hydrating app des
     isProviderVisibleToClient: () => true,
   });
   expect(await directory.listObservationTargets()).toEqual([
-    { id: "observed", workspaceDirectory: "/workspace/observed", workspaceKind: "local_checkout" },
+    {
+      id: "observed",
+      workspaceDirectory: "/workspace/observed",
+      workspaceKind: "local_checkout",
+      background: false,
+      pinnedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
   ]);
 });
 
@@ -1085,7 +1279,7 @@ test("listObservationTargets orders non-background, pinned, and most recently up
   const directory = new WorkspaceDirectory({
     getArchivingAt: () => null,
     logger: createTestLogger(),
-    projectRegistry: { list: async () => [project] },
+    projectRegistry: projectRegistry([project]),
     workspaceRegistry: {
       get: async () => null,
       // Registry order is oldest-first creation order.
@@ -1286,19 +1480,17 @@ test("scoped descriptor builds allocate independently of archived history", asyn
       getArchivingAt: () => null,
       logger,
       workspaceRegistry: registry,
-      projectRegistry: {
-        list: async () => [
-          {
-            projectId: "p",
-            rootPath: home,
-            kind: "non_git",
-            displayName: "project",
-            createdAt: NOW,
-            updatedAt: NOW,
-            archivedAt: null,
-          },
-        ],
-      },
+      projectRegistry: projectRegistry([
+        {
+          projectId: "p",
+          rootPath: home,
+          kind: "non_git",
+          displayName: "project",
+          createdAt: NOW,
+          updatedAt: NOW,
+          archivedAt: null,
+        },
+      ]),
       listAgentPayloads: (workspaceIds) =>
         agents.list({ workspaceIds, includeBackground: true, includeAncestors: true }),
       workspaceLastUserMessageTimes: (workspaceIds) =>
@@ -1371,7 +1563,7 @@ describe("WorkspaceDirectory.queryWorkspaces and getWorkspace", () => {
     const directory = new WorkspaceDirectory({
       getArchivingAt: () => null,
       logger: createTestLogger(),
-      projectRegistry: { list: async () => input.projects },
+      projectRegistry: projectRegistry(input.projects),
       workspaceRegistry: {
         listActive: async () => {
           input.onListActive?.();

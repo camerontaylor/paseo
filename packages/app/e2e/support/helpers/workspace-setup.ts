@@ -257,7 +257,7 @@ export async function findWorktreeWorkspaceForProject(
   return {
     id: workspace.id,
     name: workspace.name,
-    projectRootPath: workspace.projectRootPath,
+    projectRootPath: workspace.projectRootPath ?? "",
     workspaceDirectory: workspace.workspaceDirectory,
   };
 }
@@ -276,7 +276,10 @@ export async function fetchWorkspaceById(
   if (!workspace) {
     throw new Error(`Workspace not found: ${workspaceId}`);
   }
-  return workspace;
+  return {
+    ...workspace,
+    projectRootPath: workspace.projectRootPath ?? "",
+  };
 }
 
 export async function navigateToWorkspaceViaSidebar(
@@ -290,9 +293,9 @@ export async function navigateToWorkspaceViaSidebar(
   });
 }
 
-export async function leaveWorkspaceViaHistory(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "History", exact: true }).click();
-  await expect(page).toHaveURL(/\/sessions$/, { timeout: 30_000 });
+export async function leaveWorkspaceViaSchedules(page: Page): Promise<void> {
+  await page.getByTestId("sidebar-schedules").click();
+  await expect(page).toHaveURL(/\/schedules$/, { timeout: 30_000 });
 }
 
 export async function openWorkspaceScriptsMenu(page: Page): Promise<void> {

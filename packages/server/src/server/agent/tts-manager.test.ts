@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import pino from "pino";
 import { Readable } from "node:stream";
 
@@ -372,5 +372,114 @@ describe("TTSManager", () => {
     );
 
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("TTSManager playback pipelining", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  function start(voice: boolean, text: string, provider: TextToSpeechProvider = new FakeTts()) {
+    const manager = new TTSManager("s1", pino({ level: "silent" }), provider);
+    const abort = new AbortController();
+    const ids: string[] = [];
+    const task = manager.generateAndWaitForPlayback(
+      text,
+      (msg) => {
+        if (isAudioOutputMessage(msg)) ids.push(msg.payload.id);
+      },
+      abort.signal,
+      voice,
+    );
+    async function waitForAudio(count: number) {
+      await vi.waitFor(() => expect(ids).toHaveLength(count));
+    }
+    return { manager, ids, task, abort, waitForAudio };
+  }
+
+  it("destroys the unread third stream after abort", async () => {
+    const streams = new Map<string, Readable>();
+    const { abort, task, waitForAudio } = start(true, "One. Two. Three.", {
+      async synthesizeSpeech(text) {
+        const audio = await new FakeTts().synthesizeSpeech();
+        streams.set(text, audio.stream);
+        return audio;
+      },
+    });
+    await waitForAudio(2);
+    const third = streams.get("Three.");
+    expect(third?.readableDidRead).toBe(false);
+    expect(third?.destroyed).toBe(false);
+    const interrupted = expect(task).rejects.toThrow("Speech playback interrupted");
+    abort.abort();
+    await interrupted;
+    expect(third?.destroyed).toBe(true);
+  });
+
+  it.each([true, false])("limits pending sentences with voice mode %s", async (voice) => {
+    const { manager, ids, task, waitForAudio } = start(voice, "One. Two. Three.");
+    vi.useFakeTimers();
+    let settled = false;
+    const completion = task.finally(() => {
+      settled = true;
+    });
+    for (let index = 0; index < 3; index++) {
+      await waitForAudio(Math.min(3, index + (voice ? 2 : 1)));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(false);
+      manager.confirmAudioPlayed(ids[index]);
+    }
+    await completion;
+  });
+
+  it("waits for the first confirmation before reporting a second synthesis failure", async () => {
+    const gate = Promise.withResolvers<void>();
+    const failure = new Error("second sentence failed");
+    const { manager, ids, task, waitForAudio } = start(true, "One. Two.", {
+      async synthesizeSpeech(text) {
+        if (text === "Two.") {
+          await gate.promise;
+          throw failure;
+        }
+        return new FakeTts().synthesizeSpeech();
+      },
+    });
+    vi.useFakeTimers();
+    let settled = false;
+    const result = task.catch((error: unknown) => {
+      settled = true;
+      return error;
+    });
+    await waitForAudio(1);
+    gate.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+    manager.confirmAudioPlayed(ids[0]);
+    expect(await result).toBe(failure);
+  });
+
+  it("cancelPendingPlaybacks releases both outstanding segments", async () => {
+    const { manager, task, waitForAudio } = start(true, "One. Two.");
+    await waitForAudio(2);
+    const interrupted = expect(task).rejects.toThrow("Speech playback interrupted: interrupt");
+    manager.cancelPendingPlaybacks("interrupt");
+    await interrupted;
+  });
+
+  it("does not emit the next sentence after an earlier playback failed", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { manager, ids, task, waitForAudio } = start(true, "One. Two.", {
+      async synthesizeSpeech(text) {
+        if (text === "Two.") await gate.promise;
+        return new FakeTts().synthesizeSpeech();
+      },
+    });
+    const failed = expect(task).rejects.toThrow("Audio playback failed: native output unavailable");
+    await waitForAudio(1);
+    manager.confirmAudioPlayed(ids[0], "native output unavailable");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    gate.resolve();
+    await failed;
+    expect(ids).toHaveLength(1);
   });
 });

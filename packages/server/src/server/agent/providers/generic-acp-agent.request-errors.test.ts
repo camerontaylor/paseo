@@ -164,7 +164,9 @@ rl.on("line", (line) => {
           ],
         },
         configOptions: [
-          ...(mode === "no-model-selector" ? [] : [{
+          // reject-set-model must reach session/set_model, which upstream only calls when no
+          // model config option is advertised: it now sets the model through that option first.
+          ...(mode === "no-model-selector" || mode === "reject-set-model" ? [] : [{
             id: "model", name: "Model", category: "model", type: "select", currentValue: "default",
             options: [{ value: "default", name: "Default" },
               ...(mode === "missing-model-choice" ? [] : [{ value: "requested", name: "Requested" }])],

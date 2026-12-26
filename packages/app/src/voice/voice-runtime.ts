@@ -401,15 +401,20 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
     }
   }
 
-  async function acknowledgeChunk(chunkId: string, error?: string): Promise<void> {
+  function acknowledgeChunk(chunkId: string, error?: string): void {
     const activeSession = getActiveSession();
     if (!activeSession) {
       return;
     }
     const transport = voiceTransport();
-    if (transport) await activeSession.adapter.audioPlayed(chunkId, error, transport);
-    else if (error === undefined) await activeSession.adapter.audioPlayed(chunkId);
-    else await activeSession.adapter.audioPlayed(chunkId, error);
+    const confirm = async () => {
+      if (transport) await activeSession.adapter.audioPlayed(chunkId, error, transport);
+      else if (error === undefined) await activeSession.adapter.audioPlayed(chunkId);
+      else await activeSession.adapter.audioPlayed(chunkId, error);
+    };
+    void confirm().catch((failure) => {
+      console.warn("[VoiceRuntime] Failed to confirm audio playback:", failure);
+    });
   }
 
   async function processPlaybackQueue(serverId: string): Promise<void> {
@@ -479,9 +484,7 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
 
         if (!group.ackedChunkIds.has(nextChunk.id)) {
           group.ackedChunkIds.add(nextChunk.id);
-          void acknowledgeChunk(nextChunk.id, playbackError).catch((error) => {
-            console.warn("[VoiceRuntime] Failed to confirm audio playback:", error);
-          });
+          acknowledgeChunk(nextChunk.id, playbackError);
         }
 
         group.nextChunkToPlay += 1;
@@ -765,11 +768,7 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
   // The reconnect transition keeps its generation checks and failure cleanup together.
   // oxlint-disable-next-line complexity
   async function resyncVoiceMode(serverId: string): Promise<void> {
-    if (
-      !state.snapshot.isVoiceMode ||
-      state.snapshot.activeServerId !== serverId ||
-      !state.snapshot.activeAgentId
-    ) {
+    if (!acceptsVoiceEvents(serverId) || !state.snapshot.activeAgentId) {
       return;
     }
 
@@ -823,6 +822,15 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
         patchSnapshot((prev) => ({ ...prev, isVoiceSwitching: false }));
       }
     }
+  }
+
+  function acceptsVoiceEvents(serverId: string): boolean {
+    return (
+      state.snapshot.isVoiceMode &&
+      state.snapshot.activeServerId === serverId &&
+      state.snapshot.phase !== "stopping" &&
+      state.snapshot.phase !== "disabled"
+    );
   }
 
   const api: VoiceRuntime = {
@@ -899,6 +907,7 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
     },
 
     handleCaptureVolume(level) {
+      if (state.snapshot.phase === "stopping") return;
       const nowMs = Date.now();
       const displayLevel = state.snapshot.isMuted ? 0 : level;
       publishDisplayVolume(displayLevel, nowMs);
@@ -928,6 +937,11 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
         return;
       }
       if (!api.acceptsVoiceTransport(serverId, payload)) return;
+
+      if (state.snapshot.phase === "stopping") {
+        acknowledgeChunk(payload.id);
+        return;
+      }
 
       const groupId = payload.groupId ?? payload.id;
       const chunkIndex = payload.chunkIndex ?? 0;
@@ -1099,6 +1113,8 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
 
         try {
           stopCue();
+          state.serverSpeechDetected = false;
+          resetCaptureTelemetry();
           uploader.reset();
           state.transportReady = false;
           resetPlaybackState();
@@ -1154,17 +1170,10 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
       );
     },
 
-    shouldPlayVoiceAudio(serverId) {
-      return (
-        state.snapshot.isVoiceMode &&
-        state.snapshot.activeServerId === serverId &&
-        state.snapshot.phase !== "stopping" &&
-        state.snapshot.phase !== "disabled"
-      );
-    },
+    shouldPlayVoiceAudio: acceptsVoiceEvents,
 
     onAssistantAudioStarted(serverId) {
-      if (!state.snapshot.isVoiceMode || state.snapshot.activeServerId !== serverId) {
+      if (!acceptsVoiceEvents(serverId)) {
         return;
       }
       stopCue();
@@ -1178,7 +1187,7 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
       }
 
       getActiveSession()?.adapter.setAssistantAudioPlaying(false);
-      if (!state.snapshot.isVoiceMode) {
+      if (!acceptsVoiceEvents(serverId)) {
         return;
       }
 
@@ -1203,11 +1212,7 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
     },
 
     onTranscriptionResult(serverId, text, payload) {
-      if (
-        serverId !== state.snapshot.activeServerId ||
-        !state.snapshot.isVoiceMode ||
-        !api.acceptsVoiceTransport(serverId, payload ?? {})
-      ) {
+      if (!acceptsVoiceEvents(serverId) || !api.acceptsVoiceTransport(serverId, payload ?? {})) {
         return;
       }
       if (state.transportGeneration && text.trim() && payload?.queued !== true) return;
@@ -1244,7 +1249,7 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
     },
 
     onServerSpeechStateChanged(serverId, isSpeaking) {
-      if (serverId !== state.snapshot.activeServerId || !state.snapshot.isVoiceMode) {
+      if (!acceptsVoiceEvents(serverId)) {
         return;
       }
 
@@ -1291,11 +1296,7 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
     },
 
     onTurnEvent(serverId, agentId, eventType) {
-      if (
-        !state.snapshot.isVoiceMode ||
-        state.snapshot.activeServerId !== serverId ||
-        state.snapshot.activeAgentId !== agentId
-      ) {
+      if (!acceptsVoiceEvents(serverId) || state.snapshot.activeAgentId !== agentId) {
         return;
       }
 

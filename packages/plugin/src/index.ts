@@ -1,6 +1,7 @@
 // Shared SDK entry. Keep runtime-specific imports and re-exports on /client or /server.
 export { PLUGIN_SDK_PACKAGE_NAMES, pluginSdkEntry } from "./sdk-specifiers.js";
 export type {
+  PluginFontSizes,
   PluginTheme,
   PluginWorkspaceSnapshot,
   PluginAgentSnapshot,

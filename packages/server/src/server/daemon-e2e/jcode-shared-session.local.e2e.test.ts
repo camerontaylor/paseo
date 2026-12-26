@@ -1,14 +1,14 @@
 import { spawn } from "node:child_process";
 import { createServer, type ServerResponse } from "node:http";
 import { connect, createServer as createSocketServer, type Socket } from "node:net";
-import { mkdtemp, rm, mkdir, symlink } from "node:fs/promises";
+import { mkdir, symlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
+import { createTempDir, removeTempDir } from "../test-utils/temp-dir.js";
 import { expect, test, vi } from "vitest";
 
 // Explicit executable provenance is required: no accidental shared-daemon access.
@@ -20,7 +20,7 @@ test("jcode shares import, prompts, steering and Stop with an independent native
     throw new Error(
       "Set JCODE_E2E_BINARY to an absolute, pinned jcode executable (CI uses 39fb762)",
     );
-  const root = await mkdtemp(path.join(tmpdir(), "paseo-jcode-shared-"));
+  const root = await createTempDir("paseo-jcode-shared-");
   const socketPath = path.join(root, "jcode.sock");
   const relayPath = path.join(root, "acp.sock");
   const nativeWire: NativeFrame[] = [];
@@ -150,8 +150,9 @@ test("jcode shares import, prompts, steering and Stop with an independent native
     );
   const peerTurn = async (text: string) => {
     await expect
-      .poll(() =>
-        events.find((event) => event.type === "turn_started" && event.user_content === text),
+      .poll(
+        () => events.find((event) => event.type === "turn_started" && event.user_content === text),
+        { timeout: 15_000 },
       )
       .toMatchObject({
         identity: { runtime_generation: expect.any(String), turn_id: expect.any(Number) },
@@ -261,7 +262,7 @@ test("jcode shares import, prompts, steering and Stop with an independent native
       `${JSON.stringify({ type: "subscribe", id: 1, supports_turn_identity: true, working_dir: root, client_instance_id: "e2e-peer" })}\n`,
     );
     await expect
-      .poll(() => events.find((event) => event.type === "session"))
+      .poll(() => events.find((event) => event.type === "session"), { timeout: 15_000 })
       .toMatchObject({ session_id: expect.any(String) });
     peer.write(`${JSON.stringify({ type: "message", id: 2, content: "BASELINE" })}\n`);
     await expect.poll(() => pending.length, { timeout: 15_000 }).toBe(1);
@@ -354,7 +355,9 @@ test("jcode shares import, prompts, steering and Stop with an independent native
     const forwardIdentity = await peerTurn("PEER-TURN");
     watchedIdentity = forwardIdentity;
     await expect
-      .poll(async () => (await client!.fetchAgent({ agentId: imported.id })).agent.status)
+      .poll(async () => (await client!.fetchAgent({ agentId: imported.id })).agent.status, {
+        timeout: 15_000,
+      })
       .toBe("running");
     const forward = client.sendMessage(imported.id, "FORWARD-STEER", {
       activeTurnBehavior: "steer",
@@ -443,6 +446,7 @@ test("jcode shares import, prompts, steering and Stop with an independent native
       .poll(
         () =>
           events.filter((event) => event.type === "turn_event" && event.end === "completed").length,
+        { timeout: 15_000 },
       )
       .toBe(5);
     peer.destroy();
@@ -512,14 +516,14 @@ test("jcode shares import, prompts, steering and Stop with an independent native
     await childExited;
     model.closeAllConnections();
     await new Promise<void>((resolve) => model.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
+    await removeTempDir(root);
   }
 }, 60_000);
 
 test("jcode import keeps the model the CLI session chose", async () => {
   if (!binary || !path.isAbsolute(binary))
     throw new Error("Set JCODE_E2E_BINARY to an absolute, pinned jcode executable");
-  const root = await mkdtemp(path.join(tmpdir(), "paseo-jcode-model-"));
+  const root = await createTempDir("paseo-jcode-model-");
   const socketPath = path.join(root, "jcode.sock");
   const relayPath = path.join(root, "acp.sock");
   // Paseo reaches the daemon only through this relay, so it sees every request Paseo sends.
@@ -633,7 +637,7 @@ test("jcode import keeps the model the CLI session chose", async () => {
       `${JSON.stringify({ type: "subscribe", id: 1, supports_turn_identity: true, working_dir: root, client_instance_id: "e2e-peer" })}\n`,
     );
     await expect
-      .poll(() => events.find((event) => event.type === "session"))
+      .poll(() => events.find((event) => event.type === "session"), { timeout: 15_000 })
       .toMatchObject({ session_id: expect.any(String) });
     // The CLI user picks a model other than the daemon default, then works in the session.
     peer.write(`${JSON.stringify({ type: "set_model", id: 2, model: "gpt-5.2-mini" })}\n`);
@@ -704,7 +708,7 @@ test("jcode import keeps the model the CLI session chose", async () => {
     await childExited;
     model.closeAllConnections();
     await new Promise<void>((resolve) => model.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
+    await removeTempDir(root);
   }
 }, 60_000);
 

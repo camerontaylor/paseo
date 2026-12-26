@@ -1,11 +1,11 @@
-import { mkdtemp, mkdir, writeFile, utimes } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile, utimes } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { createTempDir } from "../../../test-utils/temp-dir.js";
 import { AgentArtifactCollector } from "./collector.js";
 
 async function makeWorkspace(): Promise<string> {
-  const root = await mkdtemp(path.join(tmpdir(), "paseo-artifact-backfill-"));
+  const root = await createTempDir("paseo-artifact-backfill-");
   await writeFile(path.join(root, "report.html"), "<h1>report</h1>");
   await writeFile(path.join(root, "notes.md"), "# notes");
   await writeFile(path.join(root, "diagram.svg"), "<svg/>");

@@ -87,7 +87,8 @@ const RetiredSideConversationTabSchema = z.object({
   target: z.object({ kind: z.literal("side_conversation") }),
 });
 
-// COMPAT(sideConversations): remove retired tabs before validating the rest of the pane.
+// COMPAT(sideConversations): added in 0.20.3-mine, remove after 2027-06-01.
+// Remove retired tabs before validating the rest of the pane.
 function stripRetiredSideConversationTabs(value: unknown): unknown {
   if (
     typeof value !== "object" ||

@@ -1,9 +1,14 @@
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { useNativeSplashHold } from "@/native-splash";
+import {
+  useSwitchDestination,
+  useSwitchDestinationReport,
+  type FirstContent,
+} from "@/mobile-panels/switch-cover";
 import { Button } from "@/components/ui/button";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { LoadingState } from "@/components/ui/loading-state";
-import type { DaemonClient, DaemonHelloRejection } from "@getpaseo/client/internal/daemon-client";
+import type { DaemonHelloRejection } from "@getpaseo/client/internal/daemon-client";
 import type { TFunction } from "i18next";
 import SquarePen from "lucide-react-native/icons/square-pen";
 import React, {
@@ -53,6 +58,7 @@ import { getActiveMessageSubmissions } from "@/composer/submission/model";
 import {
   RewindCommandCenterRegistration,
   RewindComposerRestoreProvider,
+  useIsRewinding,
 } from "@/components/rewind";
 import { useAgentDescriptor } from "@/agent-presentation";
 import {
@@ -64,10 +70,11 @@ import {
 import type { WorkspaceComposerAttachment } from "@/attachments/types";
 import { useWorkspaceAttachmentScopeKey } from "@/attachments/workspace-attachments-store";
 import { COMPACT_CONTENT_WIDTH, useIsCompactFormFactor } from "@/constants/layout";
-import { isWeb } from "@/constants/platform";
+import { isNative, isWeb } from "@/constants/platform";
 import { hasSoftwareKeyboard } from "@/keyboard";
 import { useAgentAttentionClear } from "@/hooks/use-agent-attention-clear";
 import { useAgentInputDraft, type AgentInputDraft } from "@/composer/draft/input-draft";
+import type { DraftInput } from "@/stores/draft-store";
 import {
   type AgentScreenAgent,
   type AgentScreenContinuity,
@@ -117,19 +124,24 @@ import {
   selectAgentTimelineState,
   selectAgentTimelineTurnPresentation,
   type Agent,
+  type SessionState,
   useSessionStore,
 } from "@/stores/session-store";
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
-import { buildWorkspaceTabPersistenceKey, type WorkspaceTabTarget } from "@/workspace-tabs/model";
+import type { WorkspaceTabTarget } from "@/workspace-tabs/model";
+import { openWorkspaceExplorerDirectory } from "@/file-explorer/workspace-tree";
+import { useOpenOutsideWorkspaceFolder } from "@/workspace/open-in-file-manager/outside-folder";
+import type { WorkspaceRef } from "@/workspace/ref";
 import { openWorkspaceChanges } from "@/workspace-tabs/open-supporting-view";
 import { useSettings } from "@/hooks/use-settings";
+import { useActionHandler } from "@/actions";
 import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
 import type { Theme } from "@/styles/theme";
 import type { PendingPermission } from "@/types/shared";
 import type { StreamItem } from "@/types/stream";
 import type { ViewedTimelineStatus, ViewedTimelineUiBridge } from "@/timeline/viewed-timeline-sync";
 import { getInitDeferred, getInitKey } from "@/utils/agent-initialization";
-import { derivePendingPermissionKey, normalizeAgentSnapshot } from "@/utils/agent-snapshots";
+import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
 import { applyLegacyDaemonWorkspaceOwnership } from "@/workspace/legacy-daemon-workspaces";
 import type { WorkspaceFileOpenRequest } from "@/workspace/file-open";
 import { buildDraftAgentSetup, type ClientSlashCommand } from "@/client-slash-commands";
@@ -245,8 +257,44 @@ function buildChatAgentFromState(
   };
 }
 
+const SWITCH_ERROR_CONTENT: FirstContent = { kind: "usable", view: "error" };
+const SWITCH_DRAFT_CONTENT: FirstContent = { kind: "usable", view: "draft" };
+const SWITCH_CHAT_CONTENT: FirstContent = { kind: "usable", view: "chat" };
+const SWITCH_SYNC_WAIT: FirstContent = { kind: "waiting", reason: "sync" };
+const SWITCH_PLACEMENT_WAIT: FirstContent = { kind: "waiting", reason: "placement" };
+const SWITCH_CACHE_WAIT: FirstContent = { kind: "waiting", reason: "cache" };
+const SWITCH_AGENT_WAIT: FirstContent = { kind: "waiting", reason: "agent" };
+
+function resolveReadyChatSwitchContent(input: {
+  showHistorySyncOverlay: boolean;
+  isInitialHistoryHidden: boolean;
+  showHistorySyncError: boolean;
+  hasDraft: boolean;
+}): FirstContent {
+  if (input.showHistorySyncOverlay) return SWITCH_SYNC_WAIT;
+  if (input.isInitialHistoryHidden) return SWITCH_PLACEMENT_WAIT;
+  if (input.showHistorySyncError) return SWITCH_ERROR_CONTENT;
+  if (input.hasDraft) return SWITCH_DRAFT_CONTENT;
+  return SWITCH_CHAT_CONTENT;
+}
+
+function AgentNotFoundView() {
+  const { t } = useTranslation();
+  const switchDestination = useSwitchDestination();
+  useSwitchDestinationReport(switchDestination, SWITCH_ERROR_CONTENT);
+  return (
+    <View style={styles.container} testID="agent-not-found">
+      <View style={styles.errorContainer}>
+        <Text style={styles.errorText}>{t("agentPanel.states.notFound")}</Text>
+      </View>
+    </View>
+  );
+}
+
 function AgentLoadErrorView({ message, onRetry }: { message: string; onRetry: () => void }) {
   const { t } = useTranslation();
+  const switchDestination = useSwitchDestination();
+  useSwitchDestinationReport(switchDestination, SWITCH_ERROR_CONTENT);
   return (
     <View style={styles.container} testID="agent-load-error">
       <View style={styles.errorContainer}>
@@ -270,7 +318,6 @@ function renderConversationNonReadyView(args: {
   cwd: string | null;
   viewState: AgentScreenViewState;
   effectiveAgent: AgentScreenAgent | null;
-  t: TFunction;
   onRetryLoad: () => void;
 }): React.ReactElement | null {
   if (args.draft) {
@@ -291,18 +338,11 @@ function renderChatAgentNonReadyView(args: {
   agentId: string;
   viewState: AgentScreenViewState;
   effectiveAgent: AgentScreenAgent | null;
-  t: TFunction;
   onRetryLoad: () => void;
 }): React.ReactElement | null {
-  const { serverId, agentId, viewState, effectiveAgent, t, onRetryLoad } = args;
+  const { serverId, agentId, viewState, effectiveAgent, onRetryLoad } = args;
   if (viewState.tag === "not_found") {
-    return (
-      <View style={styles.container} testID="agent-not-found">
-        <View style={styles.errorContainer}>
-          <Text style={styles.errorText}>{t("agentPanel.states.notFound")}</Text>
-        </View>
-      </View>
-    );
+    return <AgentNotFoundView />;
   }
   if (viewState.tag === "error") {
     return <AgentLoadErrorView message={viewState.message} onRetry={onRetryLoad} />;
@@ -313,51 +353,21 @@ function renderChatAgentNonReadyView(args: {
   return null;
 }
 
-function shouldStoreFetchedAgentInActiveDirectory(agent: Agent): boolean {
-  return !agent.archivedAt && Boolean(agent.projectPlacement);
-}
-
-type FetchAgentResult = Awaited<ReturnType<DaemonClient["fetchAgent"]>>;
-
-function storeFetchedAgentDetail(input: {
-  serverId: string;
-  result: NonNullable<FetchAgentResult>;
-}): Agent {
-  const normalized = normalizeAgentSnapshot(input.result.agent, input.serverId);
-  const hydrated: Agent = applyLegacyDaemonWorkspaceOwnership({
-    serverId: input.serverId,
-    agent: {
-      ...normalized,
-      projectPlacement: input.result.project,
-    },
-  });
-  const store = useSessionStore.getState();
-
-  if (shouldStoreFetchedAgentInActiveDirectory(hydrated)) {
-    getHostRuntimeStore().acceptAgentSnapshot(input.serverId, hydrated);
-  } else {
-    store.setAgentDetails(input.serverId, (previous) => {
-      const next = new Map(previous);
-      next.set(hydrated.id, hydrated);
-      return next;
-    });
+/**
+ * The placement of the agent's own record. Null means its workspace belongs to no project, so it
+ * must not fall through to another record; undefined means no placement has arrived yet.
+ */
+function selectAgentProjectPlacement(
+  state: { sessions: Record<string, SessionState> },
+  serverId: string,
+  agentId: string | null | undefined,
+): Agent["projectPlacement"] {
+  if (!agentId) {
+    return undefined;
   }
-
-  store.setPendingPermissions(input.serverId, (previous) => {
-    const next = new Map(previous);
-    for (const [key, pending] of next.entries()) {
-      if (pending.agentId === hydrated.id) {
-        next.delete(key);
-      }
-    }
-    for (const request of hydrated.pendingPermissions) {
-      const key = derivePendingPermissionKey(hydrated.id, request);
-      next.set(key, { key, agentId: hydrated.id, request });
-    }
-    return next;
-  });
-
-  return hydrated;
+  const session = state.sessions[serverId];
+  const agent = session?.agents?.get(agentId) ?? session?.agentDetails?.get(agentId);
+  return agent?.projectPlacement;
 }
 
 type ConversationTarget = Extract<WorkspaceTabTarget, { kind: "agent" } | { kind: "draft" }>;
@@ -380,6 +390,8 @@ export type ConversationSurface =
       composer: EmbeddedComposer | null;
       /** The pane or screen around the embed is the one in front. */
       isActive: boolean;
+      /** Makes this embed the one that owns the composer's keys. */
+      claimFocus: () => void;
     };
 
 export interface EmbeddedComposer {
@@ -413,8 +425,21 @@ function surfaceShowsComposer(surface: ConversationSurface): boolean {
  * first prompt creates the agent and the tab retargets. The agent gates are idle for a draft.
  */
 export function AgentConversationPanel() {
-  const { serverId, workspaceId, target, openFileInWorkspace, tabId, host } = usePaneContext();
+  const { workspace, target, openFileInWorkspace, tabId, host } = usePaneContext();
   const { isInteractive } = usePaneFocus();
+  const isCompact = useIsCompactFormFactor();
+  const openOutsideDirectory = useOpenOutsideWorkspaceFolder(workspace.serverId);
+  const openWorkspaceDirectory = useCallback(
+    (directoryPath: string) => {
+      openWorkspaceExplorerDirectory({
+        workspace,
+        directoryPath,
+        isCompact,
+        onOutsideDirectory: openOutsideDirectory,
+      });
+    },
+    [isCompact, openOutsideDirectory, workspace],
+  );
   const surface = useMemo<ConversationSurface>(
     () => ({ kind: "pane", id: tabId, host }),
     [host, tabId],
@@ -427,12 +452,13 @@ export function AgentConversationPanel() {
   return (
     <RetainedChatContent>
       <AgentPanelContent
-        serverId={serverId}
-        workspaceId={workspaceId}
+        serverId={workspace.serverId}
+        workspace={workspace}
         target={target}
         surface={surface}
         isPaneFocused={isInteractive}
         onOpenWorkspaceFile={openFileInWorkspace}
+        onOpenWorkspaceDirectory={openWorkspaceDirectory}
       />
     </RetainedChatContent>
   );
@@ -511,18 +537,20 @@ type AgentLookupState =
 
 export function AgentPanelContent({
   serverId,
-  workspaceId,
+  workspace,
   target,
   surface,
   isPaneFocused,
   onOpenWorkspaceFile,
+  onOpenWorkspaceDirectory,
 }: {
   serverId: string;
-  workspaceId: string;
+  workspace: WorkspaceRef | null;
   target: ConversationTarget;
   surface: ConversationSurface;
   isPaneFocused: boolean;
   onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
+  onOpenWorkspaceDirectory?: (directoryPath: string) => void;
 }) {
   const { t } = useTranslation();
   const resolvedAgentId = resolveConversationAgentId(target);
@@ -572,7 +600,7 @@ export function AgentPanelContent({
   return (
     <AgentPanelBody
       serverId={resolvedServerId ?? serverId}
-      workspaceId={workspaceId}
+      workspace={workspace}
       target={target}
       surface={surface}
       isPaneFocused={isPaneFocused}
@@ -580,13 +608,14 @@ export function AgentPanelContent({
       isConnected={runtimeIsConnected}
       isConnectionRefused={runtimeHelloRejection !== null}
       onOpenWorkspaceFile={onOpenWorkspaceFile}
+      onOpenWorkspaceDirectory={onOpenWorkspaceDirectory}
     />
   );
 }
 
 function AgentPanelBody({
   serverId,
-  workspaceId,
+  workspace,
   target,
   surface,
   isPaneFocused,
@@ -594,9 +623,10 @@ function AgentPanelBody({
   isConnected,
   isConnectionRefused,
   onOpenWorkspaceFile,
+  onOpenWorkspaceDirectory,
 }: {
   serverId: string;
-  workspaceId: string;
+  workspace: WorkspaceRef | null;
   target: ConversationTarget;
   surface: ConversationSurface;
   isPaneFocused: boolean;
@@ -604,24 +634,14 @@ function AgentPanelBody({
   isConnected: boolean;
   isConnectionRefused: boolean;
   onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
+  onOpenWorkspaceDirectory?: (directoryPath: string) => void;
 }) {
-  const { t } = useTranslation();
   const agentId = resolveConversationAgentId(target);
   const { isArchivingAgent: _isArchivingAgent } = useArchiveAgent();
   const hasSession = useSessionStore((state) => Boolean(state.sessions[serverId]));
   const projectPlacement = useStoreWithEqualityFn(
     useSessionStore,
-    (state) => {
-      if (!agentId) {
-        return null;
-      }
-      const session = state.sessions[serverId];
-      return (
-        session?.agents?.get(agentId)?.projectPlacement ??
-        session?.agentDetails?.get(agentId)?.projectPlacement ??
-        null
-      );
-    },
+    (state) => selectAgentProjectPlacement(state, serverId, agentId),
     (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b),
   );
   const agentState = useSessionStore(
@@ -670,7 +690,7 @@ function AgentPanelBody({
           return;
         }
 
-        storeFetchedAgentDetail({ serverId, result });
+        getHostRuntimeStore().acceptFetchedAgent(serverId, result);
         setLookupState({ tag: "idle" });
         return;
       })
@@ -688,13 +708,7 @@ function AgentPanelBody({
   }, [agentId, agentState.id, client, hasSession, isConnected, lookupState.tag, serverId]);
 
   if (lookupState.tag === "not_found") {
-    return (
-      <View style={styles.container} testID="agent-not-found">
-        <View style={styles.errorContainer}>
-          <Text style={styles.errorText}>{t("agentPanel.states.notFound")}</Text>
-        </View>
-      </View>
-    );
+    return <AgentNotFoundView />;
   }
 
   if (lookupState.tag === "error") {
@@ -729,7 +743,7 @@ function AgentPanelBody({
   return (
     <ChatAgentContent
       serverId={serverId}
-      workspaceId={workspaceId}
+      workspace={workspace}
       target={target}
       surface={surface}
       isPaneFocused={isPaneFocused}
@@ -737,6 +751,7 @@ function AgentPanelBody({
       isConnected={isConnected}
       isConnectionRefused={isConnectionRefused}
       onOpenWorkspaceFile={onOpenWorkspaceFile}
+      onOpenWorkspaceDirectory={onOpenWorkspaceDirectory}
     />
   );
 }
@@ -749,21 +764,30 @@ function AgentLoadingState({
   serverId,
   agentId,
   testID,
+  reportWait = true,
 }: {
   serverId: string;
   agentId: string;
   testID: string;
+  reportWait?: boolean;
 }) {
   const { t } = useTranslation();
   const isPaneVisible = useRetainedPanelActive();
+  const switchDestination = useSwitchDestination();
   const wait = useSessionStore(
     useShallow((state) => selectAgentLoadingWait(state.sessions[serverId], agentId)),
   );
   useNativeSplashHold(isPaneVisible && wait.source === "cache");
-  if (wait.source === "cache") return <LoadingState testID={testID} />;
+  useSwitchDestinationReport(
+    reportWait ? switchDestination : null,
+    wait.source === "cache" ? SWITCH_CACHE_WAIT : SWITCH_AGENT_WAIT,
+  );
+  const hideSpinner = switchDestination !== null;
+  if (wait.source === "cache") return <LoadingState testID={testID} hideSpinner={hideSpinner} />;
   return (
     <LoadingState
       testID={testID}
+      hideSpinner={hideSpinner}
       accessibilityLabel={
         wait.waitingFor === "agent"
           ? t("agentPanel.states.loadingAgent")
@@ -781,9 +805,21 @@ function AgentLoadingView(props: { serverId: string; agentId: string }) {
   );
 }
 
+function shouldCoverHistorySync(
+  viewState: AgentScreenViewState,
+  hasImmediatelyRevealableHistory: boolean,
+) {
+  return (
+    viewState.tag === "ready" &&
+    viewState.sync.status === "catching_up" &&
+    viewState.sync.ui === "overlay" &&
+    !(isNative && hasImmediatelyRevealableHistory)
+  );
+}
+
 function ChatAgentContent({
   serverId,
-  workspaceId,
+  workspace,
   target,
   surface,
   isPaneFocused,
@@ -791,9 +827,10 @@ function ChatAgentContent({
   isConnected,
   isConnectionRefused,
   onOpenWorkspaceFile,
+  onOpenWorkspaceDirectory,
 }: {
   serverId: string;
-  workspaceId: string;
+  workspace: WorkspaceRef | null;
   target: ConversationTarget;
   surface: ConversationSurface;
   isPaneFocused: boolean;
@@ -801,8 +838,8 @@ function ChatAgentContent({
   isConnected: boolean;
   isConnectionRefused: boolean;
   onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
+  onOpenWorkspaceDirectory?: (directoryPath: string) => void;
 }) {
-  const { t } = useTranslation();
   const tabId = surface.id;
   const agentId = resolveConversationAgentId(target);
   const isPaneVisible = useRetainedPanelActive();
@@ -819,17 +856,7 @@ function ChatAgentContent({
   );
   const projectPlacement = useStoreWithEqualityFn(
     useSessionStore,
-    (state) => {
-      if (!agentId) {
-        return null;
-      }
-      const session = state.sessions[serverId];
-      return (
-        session?.agents?.get(agentId)?.projectPlacement ??
-        session?.agentDetails?.get(agentId)?.projectPlacement ??
-        null
-      );
-    },
+    (state) => selectAgentProjectPlacement(state, serverId, agentId),
     (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b),
   );
   const isInitializingFromMap = useSessionStore((state) =>
@@ -851,7 +878,8 @@ function ChatAgentContent({
         replicaTimelineStatus: timeline.status,
         hasImmediatelyRevealableHistory:
           timeline.status === "painted" ||
-          (timeline.status === "synced" && timeline.older === "none"),
+          (timeline.status === "synced" &&
+            (timeline.older === "none" || (isNative && timeline.items.length > 0))),
       };
     }),
   );
@@ -895,7 +923,7 @@ function ChatAgentContent({
 
   const focusRequest = useWorkspaceLayoutStore((state) => {
     const request = state.focusRequest;
-    return request?.workspaceKey === `${serverId}:${workspaceId}` && request.tabId === tabId
+    return workspace !== null && request?.workspaceKey === workspace.key && request.tabId === tabId
       ? request
       : null;
   });
@@ -1078,7 +1106,7 @@ function ChatAgentContent({
             });
             return;
           }
-          storeFetchedAgentDetail({ serverId, result });
+          getHostRuntimeStore().acceptFetchedAgent(serverId, result);
         }
         if (attemptToken !== initAttemptTokenRef.current) {
           return;
@@ -1114,10 +1142,15 @@ function ChatAgentContent({
 
   const draft = useMemo<DraftConversation | null>(
     () =>
-      target.kind === "draft"
-        ? { tabId, workspaceId, draftId: target.draftId, setup: target.setup }
+      target.kind === "draft" && workspace !== null
+        ? {
+            tabId,
+            workspaceId: workspace.workspaceId,
+            draftId: target.draftId,
+            setup: target.setup,
+          }
         : null,
-    [tabId, target, workspaceId],
+    [tabId, target, workspace],
   );
   const nonReadyView = renderConversationNonReadyView({
     serverId,
@@ -1126,14 +1159,10 @@ function ChatAgentContent({
     cwd: agentState.cwd,
     viewState,
     effectiveAgent,
-    t,
     onRetryLoad: retryAgentLoad,
   });
   if (nonReadyView) return nonReadyView;
-  const showHistorySyncOverlay =
-    viewState.tag === "ready" &&
-    viewState.sync.status === "catching_up" &&
-    viewState.sync.ui === "overlay";
+  const showHistorySyncOverlay = shouldCoverHistorySync(viewState, hasImmediatelyRevealableHistory);
   const showHistorySyncError = viewState.tag === "ready" && viewState.sync.status === "sync_error";
   const isRetryingHistorySync =
     viewState.tag === "ready" &&
@@ -1143,7 +1172,7 @@ function ChatAgentContent({
   return (
     <ChatAgentReadyContent
       serverId={serverId}
-      workspaceId={workspaceId}
+      workspace={workspace}
       agentId={agentId ?? tabId}
       draft={draft}
       surface={surface}
@@ -1169,6 +1198,7 @@ function ChatAgentContent({
       onAttentionInputFocus={attentionController.clearOnInputFocus}
       onAttentionPromptSend={attentionController.clearOnPromptSend}
       onOpenWorkspaceFile={onOpenWorkspaceFile}
+      onOpenWorkspaceDirectory={onOpenWorkspaceDirectory}
     />
   );
 }
@@ -1177,7 +1207,7 @@ const EMPTY_COMPANION_ENTRIES: readonly CompanionEntry[] = [];
 
 const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   serverId,
-  workspaceId,
+  workspace,
   agentId,
   draft,
   surface,
@@ -1203,9 +1233,10 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   onAttentionInputFocus,
   onAttentionPromptSend,
   onOpenWorkspaceFile,
+  onOpenWorkspaceDirectory,
 }: {
   serverId: string;
-  workspaceId: string;
+  workspace: WorkspaceRef | null;
   /** The agent's id, or the tab id while a draft has no agent yet. */
   agentId: string;
   draft: DraftConversation | null;
@@ -1232,6 +1263,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   onAttentionInputFocus: () => void;
   onAttentionPromptSend: () => void;
   onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
+  onOpenWorkspaceDirectory?: (directoryPath: string) => void;
 }) {
   const showsComposer = draft !== null || surfaceShowsComposer(surface);
   // The dock lays out fullscreen for the same session the composer edits in.
@@ -1260,8 +1292,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   // readable on older hosts without reconstructing a companion stream.
   const companionStreamSupported = useHostFeature(serverId, "companionStreamPortV1");
   const isWorkspaceRestoring = useWorkspaceArchiveUndoRestoringAgent({
-    serverId,
-    workspaceId,
+    workspace,
     agentId,
   });
   const hasActiveComposer = !agentState.archivedAt && !isArchivingCurrentAgent;
@@ -1297,6 +1328,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     textSource,
     editText,
     replaceText,
+    restoreIfEmpty,
     textReplacement,
     attachments,
     setAttachments,
@@ -1311,6 +1343,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       textSource,
       editText,
       replaceText,
+      restoreIfEmpty,
       textReplacement,
       attachments,
       setAttachments,
@@ -1324,6 +1357,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       textSource,
       editText,
       replaceText,
+      restoreIfEmpty,
       textReplacement,
       attachments,
       setAttachments,
@@ -1377,7 +1411,15 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   const {
     isHidden: isInitialHistoryHidden,
     onVisibilityChange: handleInitialHistoryVisibilityChange,
-  } = useInitialHistoryOverlay(agentId, isInitialHistoryLoading);
+  } = useInitialHistoryOverlay(agentId, { isInitialHistoryLoading, draft, showHistorySyncError });
+  const switchDestination = useSwitchDestination();
+  const readySwitchContent = resolveReadyChatSwitchContent({
+    showHistorySyncOverlay,
+    isInitialHistoryHidden,
+    showHistorySyncError,
+    hasDraft: draft !== null,
+  });
+  useSwitchDestinationReport(switchDestination, readySwitchContent);
   const handleAttentionInteraction = useCallback(() => {
     onAttentionInputFocus();
     return false;
@@ -1394,6 +1436,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
           <AgentStreamSection
             streamViewRef={streamViewRef}
             serverId={serverId}
+            workspace={workspace}
             agentId={agentId}
             agent={effectiveAgent}
             draft={draft}
@@ -1405,15 +1448,11 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
             onInitialHistoryVisibilityChange={handleInitialHistoryVisibilityChange}
             toast={toastApi}
             onOpenWorkspaceFile={onOpenWorkspaceFile}
+            onOpenWorkspaceDirectory={onOpenWorkspaceDirectory}
           />
         </RenderProfile>
         {showsTrack && !draft ? (
-          <AgentTracks
-            serverId={serverId}
-            workspaceId={workspaceId}
-            agentId={agentId}
-            parentAgentId={parentPillAgentId}
-          />
+          <AgentTracks agentId={agentId} parentAgentId={parentPillAgentId} />
         ) : null}
       </View>
     </RetainedPanel>
@@ -1483,10 +1522,13 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     </ChatSurface>
   );
 
+  const restoreRewoundDraft = useStableEvent((rewoundDraft: DraftInput) => {
+    if (composerEditingSession.hasAttachments()) return false;
+    return agentInputDraft.restoreIfEmpty(rewoundDraft);
+  });
   const content = (
     <RewindComposerRestoreProvider
-      textSource={agentInputDraft.textSource}
-      setText={agentInputDraft.replaceText}
+      restoreIfEmpty={restoreRewoundDraft}
       onRewindComplete={handleRewindComplete}
     >
       {hasAgentComposer ? (
@@ -1575,7 +1617,20 @@ const ChatAgentDockContent = memo(function ChatAgentDockContent({
   );
 });
 
-function useInitialHistoryOverlay(agentId: string, isInitialHistoryLoading: boolean) {
+function useInitialHistoryOverlay(
+  agentId: string,
+  {
+    isInitialHistoryLoading,
+    draft,
+    showHistorySyncError,
+  }: {
+    isInitialHistoryLoading: boolean;
+    draft: DraftConversation | null;
+    showHistorySyncError: boolean;
+  },
+) {
+  // Native lists are transparent until placed, even when the replica is already warm.
+  const waitForVisibility = isNative ? !draft && !showHistorySyncError : isInitialHistoryLoading;
   const [revealedAgentId, setRevealedAgentId] = useState<string | null>(null);
   const onVisibilityChange = useCallback(
     (visible: boolean) => {
@@ -1587,7 +1642,7 @@ function useInitialHistoryOverlay(agentId: string, isInitialHistoryLoading: bool
     [agentId],
   );
   return {
-    isHidden: isInitialHistoryLoading && revealedAgentId !== agentId,
+    isHidden: waitForVisibility && revealedAgentId !== agentId,
     onVisibilityChange,
   };
 }
@@ -1604,10 +1659,17 @@ function ChatHistoryLoadingOverlay({
   showInitialHistoryOverlay: boolean;
 }) {
   const { t } = useTranslation();
+  const switchDestination = useSwitchDestination();
+  const hideSpinner = switchDestination !== null;
   if (showHistorySyncOverlay) {
     return (
       <View style={styles.historySyncOverlay}>
-        <AgentLoadingState serverId={serverId} agentId={agentId} testID="agent-history-overlay" />
+        <AgentLoadingState
+          serverId={serverId}
+          agentId={agentId}
+          testID="agent-history-overlay"
+          reportWait={false}
+        />
       </View>
     );
   }
@@ -1616,6 +1678,7 @@ function ChatHistoryLoadingOverlay({
       <View style={[styles.historySyncOverlay, styles.initialHistoryOverlay]}>
         <LoadingState
           testID="agent-initial-fill"
+          hideSpinner={hideSpinner}
           accessibilityLabel={t("agentPanel.states.loadingHistory")}
         />
       </View>
@@ -1728,6 +1791,7 @@ function SheetAgentFacts({ serverId, agentId }: { serverId: string; agentId: str
 const AgentStreamSection = memo(function AgentStreamSection({
   streamViewRef,
   serverId,
+  workspace,
   agentId,
   agent,
   draft,
@@ -1739,9 +1803,11 @@ const AgentStreamSection = memo(function AgentStreamSection({
   onInitialHistoryVisibilityChange,
   toast,
   onOpenWorkspaceFile,
+  onOpenWorkspaceDirectory,
 }: {
   streamViewRef: React.RefObject<AgentStreamViewHandle | null>;
   serverId: string;
+  workspace: WorkspaceRef | null;
   agentId?: string;
   agent: AgentScreenAgent | null;
   draft: DraftConversation | null;
@@ -1754,6 +1820,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
   onInitialHistoryVisibilityChange?: (visible: boolean) => void;
   toast: ReturnType<typeof useToastHost>["api"];
   onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
+  onOpenWorkspaceDirectory?: (directoryPath: string) => void;
 }) {
   const isCompactFormFactor = useIsCompactFormFactor();
   // The track bar's space is reserved whenever the bar is mounted, pills or not: pills come and go
@@ -1816,6 +1883,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
         ref={streamViewRef}
         agentId={draftTimeline.agent.id}
         serverId={serverId}
+        workspace={workspace ?? undefined}
         context={draftTimeline.agent}
         streamItems={draftTimeline.streamItems}
         pendingPermissions={EMPTY_PENDING_PERMISSIONS}
@@ -1825,6 +1893,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
         pendingMessageSubmissions={draftTimeline.pendingMessageSubmissions}
         turnPresentation={draftTimeline.turnPresentation}
         onOpenWorkspaceFile={onOpenWorkspaceFile}
+        onOpenWorkspaceDirectory={onOpenWorkspaceDirectory}
       />
     );
   }
@@ -1836,6 +1905,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
       ref={streamViewRef}
       agentId={agent.id}
       serverId={serverId}
+      workspace={workspace ?? undefined}
       context={agent}
       streamItems={streamItems}
       pendingPermissions={pendingPermissions}
@@ -1850,6 +1920,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
       pendingMessageSubmissions={pendingMessageSubmissions}
       turnPresentation={turnPresentation}
       onOpenWorkspaceFile={onOpenWorkspaceFile}
+      onOpenWorkspaceDirectory={onOpenWorkspaceDirectory}
     />
   );
 });
@@ -1866,7 +1937,7 @@ function DraftComposerSection({
   isPaneFocused: boolean;
   editingSession: ComposerEditingSession;
 }) {
-  const { openImportSheet, retargetCurrentTab } = usePaneContext();
+  const { workspace, openImportSheet, retargetCurrentTab } = usePaneContext();
   const handleCreated = useCallback(
     (agentSnapshot: Parameters<typeof normalizeAgentSnapshot>[0]) => {
       const normalized = normalizeAgentSnapshot(agentSnapshot, serverId);
@@ -1879,8 +1950,7 @@ function DraftComposerSection({
 
   return (
     <WorkspaceDraftComposer
-      serverId={serverId}
-      workspaceId={draft.workspaceId}
+      workspace={workspace}
       tabId={draft.tabId}
       draftId={draft.draftId}
       initialSetup={draft.setup}
@@ -1956,7 +2026,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
   };
   if (surface.kind === "embed") {
     return surface.composer ? (
-      <EmbeddedAgentComposer {...composer} options={surface.composer} />
+      <EmbeddedAgentComposer {...composer} options={surface.composer} surface={surface} />
     ) : null;
   }
   return <PaneAgentComposer {...composer} />;
@@ -2007,6 +2077,7 @@ function AgentComposer({
   inputMode,
   placeholder,
 }: AgentComposerProps & AgentComposerSurfaceProps) {
+  const isRewinding = useIsRewinding(serverId, agentId);
   const isCompactFormFactor = useIsCompactFormFactor();
   const { onLayout: onInputAreaLayout, isBelow: isCompactComposerLayout } = useContainerWidthBelow(
     COMPACT_CONTENT_WIDTH,
@@ -2034,6 +2105,7 @@ function AgentComposer({
         autoFocus={autoFocus}
         autoFocusKey={String(agentInputDraft.attachmentFocusRequestId)}
         isSubmitLoading={isSubmitLoading}
+        isSubmitBlocked={isRewinding}
         onAttentionInputFocus={onAttentionInputFocus}
         onAttentionPromptSend={onAttentionPromptSend}
         onComposerHeightChange={onComposerHeightChange}
@@ -2051,17 +2123,15 @@ function AgentComposer({
 function PaneAgentComposer(props: AgentComposerProps) {
   const { agentId, serverId, cwd } = props;
   const isCompactFormFactor = useIsCompactFormFactor();
-  const paneContext = usePaneContext();
+  const { workspace, tabId, retargetCurrentTab } = usePaneContext();
   const openInSidePane = useSettings((settings) => settings.openInSidePane);
-  const { workspaceId, tabId, retargetCurrentTab } = paneContext;
   const { archiveAgent } = useArchiveAgent();
   const closeWorkspaceTab = useWorkspaceLayoutStore((state) => state.closeTab);
-  const hideWorkspaceAgent = useWorkspaceLayoutStore((state) => state.hideAgent);
   const unpinWorkspaceAgent = useWorkspaceLayoutStore((state) => state.unpinAgent);
   const workspaceAttachmentScopeKey = useWorkspaceAttachmentScopeKey({
     serverId,
     cwd,
-    workspaceId,
+    workspaceId: workspace.workspaceId,
   });
   const attachmentScopeKeys = useMemo(
     () => [workspaceAttachmentScopeKey],
@@ -2074,11 +2144,11 @@ function PaneAgentComposer(props: AgentComposerProps) {
       }
       openWorkspaceChanges({
         isCompact: isCompactFormFactor,
-        workspaceKey: buildWorkspaceTabPersistenceKey({ serverId, workspaceId }),
+        workspaceKey: workspace.key,
         preferences: openInSidePane,
       });
     },
-    [isCompactFormFactor, openInSidePane, serverId, workspaceId],
+    [isCompactFormFactor, openInSidePane, workspace.key],
   );
 
   const handleClientSlashCommand = useCallback(
@@ -2088,11 +2158,7 @@ function PaneAgentComposer(props: AgentComposerProps) {
         throw new Error("Agent not found");
       }
 
-      const workspaceKey = buildWorkspaceTabPersistenceKey({ serverId, workspaceId });
-      if (workspaceKey) {
-        unpinWorkspaceAgent(workspaceKey, agentId);
-        hideWorkspaceAgent(workspaceKey, agentId);
-      }
+      unpinWorkspaceAgent(workspace.key, agentId);
 
       if (command.kind === "replace-agent-with-draft") {
         retargetCurrentTab({
@@ -2100,8 +2166,8 @@ function PaneAgentComposer(props: AgentComposerProps) {
           draftId: generateDraftId(),
           setup: buildDraftAgentSetup(agent),
         });
-      } else if (workspaceKey) {
-        closeWorkspaceTab(workspaceKey, tabId);
+      } else {
+        closeWorkspaceTab(workspace.key, tabId);
       }
 
       await archiveAgent({ serverId, agentId });
@@ -2110,19 +2176,18 @@ function PaneAgentComposer(props: AgentComposerProps) {
       agentId,
       archiveAgent,
       closeWorkspaceTab,
-      hideWorkspaceAgent,
       retargetCurrentTab,
       serverId,
       tabId,
       unpinWorkspaceAgent,
-      workspaceId,
+      workspace.key,
     ],
   );
 
   return (
     <AgentComposer
       {...props}
-      workspaceId={workspaceId}
+      workspaceId={workspace.workspaceId}
       onClientSlashCommand={handleClientSlashCommand}
       attachmentScopeKeys={attachmentScopeKeys}
       onOpenWorkspaceAttachment={handleOpenWorkspaceAttachment}
@@ -2138,8 +2203,12 @@ function PaneAgentComposer(props: AgentComposerProps) {
  */
 function EmbeddedAgentComposer({
   options,
+  surface,
   ...props
-}: AgentComposerProps & { options: EmbeddedComposer }) {
+}: AgentComposerProps & {
+  options: EmbeddedComposer;
+  surface: Extract<ConversationSurface, { kind: "embed" }>;
+}) {
   const { agentId, serverId } = props;
   const workspaceId = useSessionStore(
     (state) => resolveChatAgentFromSession(state, serverId, agentId)?.workspaceId ?? null,
@@ -2164,6 +2233,19 @@ function EmbeddedAgentComposer({
       await archiveAgent({ serverId, agentId });
     },
     [agentId, archiveAgent, serverId],
+  );
+
+  // The composer's own Cmd+L handler runs only once this embed owns the keys, which a screen
+  // with no focused embed has not decided yet. This one sits in the surrounding scope, so the
+  // owning embed's handler still wins and this takes over only when none does.
+  const { editingSession } = props;
+  useActionHandler(
+    "paseo/message-input.focus",
+    () => {
+      surface.claimFocus();
+      editingSession.focus();
+    },
+    { enabled: surface.isActive },
   );
 
   return (
@@ -2195,6 +2277,9 @@ function AgentSessionUnavailableState({
   isUnknownDaemon?: boolean;
   t: TFunction;
 }) {
+  const switchDestination = useSwitchDestination();
+  useSwitchDestinationReport(switchDestination, SWITCH_ERROR_CONTENT);
+
   if (isUnknownDaemon) {
     return (
       <View style={styles.container}>

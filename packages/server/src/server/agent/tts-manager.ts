@@ -29,6 +29,10 @@ type PreparedSegmentResult =
 
 const MAX_TTS_SEGMENT_CHARS = 260;
 const TTS_PREFETCH_SEGMENTS = 2;
+// Voice mode: segments emitted to the app whose playback is not yet confirmed. The app queues
+// voice audio groups in order, so the next sentence is already on the device when the previous
+// one ends instead of waiting for the ack round trip.
+const TTS_VOICE_MAX_UNCONFIRMED_SEGMENTS = 2;
 const CLOSED_AUDIO_ID_TTL_MS = 10_000;
 const PLAYBACK_CONFIRMATION_TIMEOUT_MS = 120_000;
 
@@ -200,6 +204,11 @@ export class TTSManager {
 
     scheduleNextSegments();
 
+    const unconfirmed: Promise<void>[] = [];
+    // Voice mode runs ahead of confirmations, so a playback can fail while the next segment is
+    // still synthesizing.
+    const playbackFailures: unknown[] = [];
+
     try {
       for (const segment of segments) {
         if (abortSignal.aborted) {
@@ -220,6 +229,11 @@ export class TTSManager {
           throw result.error;
         }
 
+        if (playbackFailures.length > 0) {
+          this.destroySpeechStream(result.prepared.stream);
+          throw playbackFailures[0];
+        }
+
         this.logger.info(
           {
             segmentIndex: segment.index,
@@ -231,25 +245,45 @@ export class TTSManager {
         );
 
         const emitStart = Date.now();
-        await this.emitPreparedSegment({
+        const { played } = await this.emitPreparedSegment({
           prepared: result.prepared,
           emitMessage,
           abortSignal,
           isVoiceMode,
         });
-        this.logger.info(
-          {
-            segmentIndex: segment.index,
-            emitAndPlayMs: Date.now() - emitStart,
-            totalElapsedMs: Date.now() - ttsStartMs,
-          },
-          `TTS segment ${segment.index} playback confirmed (emit+play ${Date.now() - emitStart}ms, total ${Date.now() - ttsStartMs}ms)`,
-        );
+        const confirmed = played.then(() => {
+          return this.logger.info(
+            {
+              segmentIndex: segment.index,
+              emitAndPlayMs: Date.now() - emitStart,
+              totalElapsedMs: Date.now() - ttsStartMs,
+            },
+            `TTS segment ${segment.index} playback confirmed (emit+play ${Date.now() - emitStart}ms, total ${Date.now() - ttsStartMs}ms)`,
+          );
+        });
+        // Handle the rejection now: it can land before this promise is awaited below.
+        void confirmed.catch((error: unknown) => {
+          playbackFailures.push(error);
+        });
+        unconfirmed.push(confirmed);
+
+        // Only voice mode may run ahead: its app queues audio groups in order. Other clients
+        // play each group immediately, so they must finish one segment before the next.
+        const maxUnconfirmed = isVoiceMode ? TTS_VOICE_MAX_UNCONFIRMED_SEGMENTS : 1;
+        while (unconfirmed.length >= maxUnconfirmed) {
+          await unconfirmed.shift()!;
+        }
 
         scheduleNextSegments();
       }
+
+      while (unconfirmed.length > 0) {
+        await unconfirmed.shift()!;
+      }
     } finally {
       this.cleanupPrefetchedSegments(inflight);
+      // A later synthesis or stream failure must not end speak while earlier audio plays.
+      await Promise.allSettled(unconfirmed);
       this.logger.info(
         { totalMs: Date.now() - ttsStartMs },
         `TTS generateAndWaitForPlayback done (${Date.now() - ttsStartMs}ms)`,
@@ -352,14 +386,19 @@ export class TTSManager {
     this.recentlyClosedAudioIds.set(audioId, now + CLOSED_AUDIO_ID_TTL_MS);
   }
 
+  /**
+   * Emits the segment's audio to the client. Resolves once the audio is sent; the returned
+   * promise resolves when the client has confirmed playback, and rejects with an
+   * AudioPlaybackError when playback is interrupted, fails on the client or is never confirmed.
+   */
   private async emitPreparedSegment(params: {
     prepared: PreparedTtsSegment;
     emitMessage: (msg: SessionOutboundMessage) => void;
     abortSignal: AbortSignal;
     isVoiceMode: boolean;
-  }): Promise<void> {
+  }): Promise<{ played: Promise<void> }> {
     const { prepared, emitMessage, abortSignal, isVoiceMode } = params;
-    const { stream, format, text } = prepared;
+    const { stream, format } = prepared;
 
     const audioId = uuidv4();
     let playbackResolve!: () => void;
@@ -382,10 +421,9 @@ export class TTSManager {
 
     this.pendingPlaybacks.set(audioId, pendingPlayback);
 
-    let onAbort: (() => void) | undefined;
     let playbackTimeout: ReturnType<typeof setTimeout> | undefined;
 
-    onAbort = () => {
+    const onAbort = () => {
       this.logger.debug("Aborted while waiting for playback");
       pendingPlayback.streamEnded = true;
       pendingPlayback.pendingChunks = 0;
@@ -397,6 +435,14 @@ export class TTSManager {
 
     abortSignal.addEventListener("abort", onAbort, { once: true });
     if (abortSignal.aborted) onAbort();
+
+    const cleanup = () => {
+      clearTimeout(playbackTimeout);
+      this.pendingPlaybacks.delete(audioId);
+      this.rememberClosedAudioId(audioId);
+      abortSignal.removeEventListener("abort", onAbort);
+      this.destroySpeechStream(stream);
+    };
 
     try {
       const buffers: Buffer[] = [];
@@ -446,25 +492,19 @@ export class TTSManager {
         this.rememberClosedAudioId(audioId);
         playbackResolve();
       }
-
-      await playbackPromise;
     } catch (error) {
+      cleanup();
       if (abortSignal.aborted) {
         throw new AudioPlaybackError("interrupted", "Speech playback interrupted");
       }
       this.logger.error({ err: error, audioId }, "Audio output failed");
       throw error;
-    } finally {
-      clearTimeout(playbackTimeout);
-      this.pendingPlaybacks.delete(audioId);
-      this.rememberClosedAudioId(audioId);
-      if (onAbort) {
-        abortSignal.removeEventListener("abort", onAbort);
-      }
-      this.destroySpeechStream(stream);
     }
 
-    this.logger.debug({ audioId, textLength: text.length }, "Audio playback confirmed");
+    // Wrapped in an object: returning a bare promise from an async function would flatten it
+    // and make the caller wait for the confirmation again.
+    const played = playbackPromise.finally(cleanup);
+    return { played };
   }
 
   /**

@@ -17,6 +17,7 @@ export const builtinPlugins = [
   "jcode-provider",
   "kimi-usage-source",
   "minimax-usage-source",
+  "mistral-vibe-provider",
   "muse-provider",
   "omp-usage-source",
   "opencode-go-usage-source",
