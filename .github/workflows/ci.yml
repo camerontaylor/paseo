@@ -251,6 +251,13 @@ jobs:
       - name: Verify built-in plugins from built output
         run: node --test scripts/builtin-plugins-dist.test.mjs
 
+      # FORK: the fork imports @getpaseo/expo-two-way-audio statically in
+      # packages/app/src/audio/audio-engine.native.ts, where upstream requires it at
+      # runtime. Its declarations are built, not committed, and build:server does not
+      # build it, so the app workspace cannot typecheck without this step.
+      - name: Build the native audio module
+        run: npm run build --workspace=@getpaseo/expo-two-way-audio
+
       - name: Typecheck all packages
         run: npm run typecheck
 
