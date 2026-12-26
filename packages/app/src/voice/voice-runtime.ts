@@ -1102,19 +1102,23 @@ export function createVoiceRuntime(deps: VoiceRuntimeDeps): VoiceRuntime {
 
     async stopVoice() {
       const requestedGeneration = ++state.generation;
+      // Shutdown begins at the call, not when the lifecycle lane reaches this stop. The lane
+      // serialises teardown against an in-flight start, but audio that arrives in between must
+      // be acknowledged instead of played, and the panel must stop showing capture telemetry.
+      // Deferring the phase let both leak for the length of the preceding operation.
+      patchSnapshot((prev) => ({
+        ...prev,
+        isVoiceSwitching: true,
+        phase: "stopping",
+      }));
+      state.serverSpeechDetected = false;
+      resetCaptureTelemetry();
       const stopCurrentVoice = async () => {
         const activeSession = getActiveSession();
         const generation = requestedGeneration;
-        patchSnapshot((prev) => ({
-          ...prev,
-          isVoiceSwitching: true,
-          phase: "stopping",
-        }));
 
         try {
           stopCue();
-          state.serverSpeechDetected = false;
-          resetCaptureTelemetry();
           uploader.reset();
           state.transportReady = false;
           resetPlaybackState();
