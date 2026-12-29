@@ -1,16 +1,16 @@
-import { mkdtemp, mkdir, writeFile, rm, symlink, realpath } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createTempDir, removeTempDir } from "../../test-utils/temp-dir.js";
 import { discoverPackageScripts } from "./package-scripts.js";
 
 describe("package script discovery", () => {
   let root: string;
   beforeEach(async () => {
-    root = await realpath(await mkdtemp(join(tmpdir(), "paseo-package-scripts-")));
+    root = await createTempDir("paseo-package-scripts-");
   });
   afterEach(async () => {
-    await rm(root, { recursive: true, force: true });
+    await removeTempDir(root);
   });
 
   async function manifest(path: string, value: unknown): Promise<void> {
@@ -56,7 +56,7 @@ describe("package script discovery", () => {
     }
     await manifest("src/tool", { scripts: { test: "echo yes" } });
     await symlink(root, join(root, "loop"), "dir");
-    const outside = await mkdtemp(join(tmpdir(), "paseo-outside-package-"));
+    const outside = await createTempDir("paseo-outside-package-");
     try {
       await writeFile(
         join(outside, "package.json"),
@@ -67,7 +67,7 @@ describe("package script discovery", () => {
         [...(await discoverPackageScripts(root)).values()].map((script) => script.packageJson.path),
       ).toEqual(["src/tool/package.json"]);
     } finally {
-      await rm(outside, { recursive: true, force: true });
+      await removeTempDir(outside);
     }
   });
 

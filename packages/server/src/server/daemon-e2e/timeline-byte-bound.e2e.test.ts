@@ -1,13 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 
 import { createDaemonTestContext, type DaemonTestContext } from "../test-utils/index.js";
+import { createTempDirSync, removeTempDirSync } from "../../test-utils/temp-dir.js";
 import { TIMELINE_PAGE_BYTE_BUDGET } from "../websocket/physical-socket.js";
 
 function tmpCwd(): string {
-  return mkdtempSync(path.join(tmpdir(), "daemon-e2e-"));
+  return createTempDirSync("daemon-e2e-");
 }
 
 // The server enforces the budget on the projection entries; the wire response adds a
@@ -98,7 +96,7 @@ describe("daemon E2E - timeline byte bound (#2610)", () => {
       }
       expect(seen.size).toBe(400);
     } finally {
-      rmSync(cwd, { recursive: true, force: true });
+      removeTempDirSync(cwd);
     }
   }, 60_000);
 
@@ -161,7 +159,7 @@ describe("daemon E2E - timeline byte bound (#2610)", () => {
       expect(tail.hasOlder).toBe(true);
       expect(projectedPageBytes(tail.entries)).toBeLessThanOrEqual(TIMELINE_PAGE_BYTE_BUDGET);
     } finally {
-      rmSync(cwd, { recursive: true, force: true });
+      removeTempDirSync(cwd);
     }
   }, 60_000);
 
@@ -203,7 +201,7 @@ describe("daemon E2E - timeline byte bound (#2610)", () => {
       expect(older.hasOlder).toBe(true);
       expect(projectedPageBytes(older.entries)).toBeLessThanOrEqual(TIMELINE_PAGE_BYTE_BUDGET);
     } finally {
-      rmSync(cwd, { recursive: true, force: true });
+      removeTempDirSync(cwd);
     }
   }, 60_000);
 });

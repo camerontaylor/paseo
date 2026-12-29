@@ -1,20 +1,18 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createTempDir, removeTempDir } from "../../../test-utils/temp-dir.js";
 import { AgentArtifactCollector } from "./collector.js";
 
 const temporaryDirectories: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(
-    temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true })),
-  );
+  await Promise.all(temporaryDirectories.splice(0).map((directory) => removeTempDir(directory)));
 });
 
 describe("AgentArtifactCollector", () => {
   it("collects supported files created by shell-style writes during a turn", async () => {
-    const cwd = await mkdtemp(path.join(os.tmpdir(), "paseo-artifacts-"));
+    const cwd = await createTempDir("paseo-artifacts-");
     temporaryDirectories.push(cwd);
     await mkdir(path.join(cwd, "reports"));
     const collector = new AgentArtifactCollector();
@@ -37,7 +35,7 @@ describe("AgentArtifactCollector", () => {
   });
 
   it("caps the retained artifact list at the per-agent ceiling during a turn", async () => {
-    const cwd = await mkdtemp(path.join(os.tmpdir(), "paseo-artifacts-"));
+    const cwd = await createTempDir("paseo-artifacts-");
     temporaryDirectories.push(cwd);
     await mkdir(path.join(cwd, "out"));
     const collector = new AgentArtifactCollector();
@@ -57,7 +55,7 @@ describe("AgentArtifactCollector", () => {
   });
 
   it("uses completed write tool calls when the recursive watcher is unavailable", async () => {
-    const cwd = await mkdtemp(path.join(os.tmpdir(), "paseo-artifacts-"));
+    const cwd = await createTempDir("paseo-artifacts-");
     temporaryDirectories.push(cwd);
     const collector = new AgentArtifactCollector();
     collector.beginTurn("agent-2", cwd);

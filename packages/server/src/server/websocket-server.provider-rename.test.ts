@@ -1,7 +1,5 @@
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import { createServer, type Server as HTTPServer } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import path from "node:path";
 
 import type pino from "pino";
@@ -16,6 +14,7 @@ import type { ScheduleService } from "./schedule/service.js";
 import { createStub } from "./test-utils/class-mocks.js";
 import { createProviderSnapshotManagerStub } from "./test-utils/session-stubs.js";
 import { createTestLogger } from "../test-utils/test-logger.js";
+import { createTempDirSync, removeTempDirSync } from "../test-utils/temp-dir.js";
 import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
 import type { WorkspaceAutoName } from "./workspace-auto-name.js";
 
@@ -35,7 +34,7 @@ afterEach(async () => {
   await Promise.all(harnesses.splice(0).map((harness) => harness.stop()));
   vi.restoreAllMocks();
   for (const dir of tempDirs.splice(0)) {
-    rmSync(dir, { recursive: true, force: true });
+    removeTempDirSync(dir);
   }
 });
 
@@ -134,7 +133,7 @@ function createWebSocketServer(params: {
 }
 
 async function startHarness(): Promise<ProviderRenameHarness> {
-  const paseoHome = mkdtempSync(path.join(tmpdir(), "paseo-provider-rename-"));
+  const paseoHome = createTempDirSync("paseo-provider-rename-");
   tempDirs.push(paseoHome);
 
   const agentStorage = new AgentStorage(path.join(paseoHome, "agents"), createTestLogger());

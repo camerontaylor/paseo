@@ -8,7 +8,7 @@ import { useTranslation } from "react-i18next";
 import { buildAgentDeepLink, type AgentDeepLinkTarget } from "@getpaseo/protocol/agent-deep-link";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useToast } from "@/contexts/toast-context";
+import { useOptionalToast } from "@/contexts/toast-context";
 
 export function PlanCopyActions({ text, source }: { text: string; source?: AgentDeepLinkTarget }) {
   return (
@@ -21,7 +21,9 @@ export function PlanCopyActions({ text, source }: { text: string; source?: Agent
 
 function PlanCopyButton({ content, kind }: { content: string; kind: "content" | "link" }) {
   const { t } = useTranslation();
-  const toast = useToast();
+  // A plan card also renders outside the app shell (previews, isolated surfaces), where no
+  // toast host exists. Copying still works there; only the confirmation is skipped.
+  const toast = useOptionalToast();
   const label = t(
     kind === "content" ? "agentStream.permission.copyContent" : "agentStream.permission.copyLink",
   );
@@ -31,14 +33,14 @@ function PlanCopyButton({ content, kind }: { content: string; kind: "content" | 
       if (!copied) throw new Error("Clipboard write failed");
     },
     onSuccess: () =>
-      toast.copied(
+      toast?.copied(
         t(
           kind === "content"
             ? "agentStream.permission.contentCopied"
             : "agentStream.permission.linkCopied",
         ),
       ),
-    onError: () => toast.error(t("agentStream.permission.copyFailed")),
+    onError: () => toast?.error(t("agentStream.permission.copyFailed")),
   });
   const { mutate } = copy;
   const handlePress = useCallback(() => mutate(), [mutate]);

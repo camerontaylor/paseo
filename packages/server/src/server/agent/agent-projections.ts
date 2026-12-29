@@ -31,6 +31,13 @@ import {
 import { restoreCompanionEntries } from "./companion-stream.js";
 export type { ManagedAgent };
 
+export function resolveAgentTitle(
+  stored: Pick<StoredAgentRecord, "title"> | null | undefined,
+  live: Pick<ManagedAgent, "config"> | null | undefined,
+): string | undefined {
+  return stored?.title ?? live?.config.title ?? undefined;
+}
+
 interface ProjectionOptions {
   title?: string | null;
   createdAt?: string;
@@ -106,6 +113,7 @@ export function toStoredAgentRecord(
     persistence,
     ...projectSessionMetrics(agent.sessionMetrics),
     lastError: agent.lastError ?? undefined,
+    ...(agent.lastSettledTurnId ? { lastSettledTurnId: agent.lastSettledTurnId } : {}),
     requiresAttention: agent.attention.requiresAttention,
     attentionReason: agent.attention.requiresAttention ? agent.attention.attentionReason : null,
     attentionTimestamp: agent.attention.requiresAttention
@@ -123,6 +131,23 @@ export function toStoredAgentRecord(
 function projectUsageScopeKey(agent: ManagedAgent): string | undefined {
   const usageSession = agent.session?.usageSession?.();
   return usageSession ? `${usageSession.sessionKey}:${usageSession.model ?? ""}` : undefined;
+}
+
+function projectAgentStatusAndTurn(
+  agent: ManagedAgent,
+): Pick<AgentSnapshotPayload, "status" | "activeTurn" | "nextTurnPending"> {
+  const status = agent.lifecycle === "idle" && agent.pendingTurnClaim ? "running" : agent.lifecycle;
+  const activeTurn = agent.activeTurnId
+    ? {
+        turnId: agent.activeTurnId,
+        startedAt: agent.activeTurnStartedAt?.toISOString() ?? null,
+      }
+    : null;
+  return {
+    status,
+    activeTurn,
+    ...(agent.pendingTurnClaim ? { nextTurnPending: true } : {}),
+  };
 }
 
 export function toAgentPayload(
@@ -148,14 +173,8 @@ export function toAgentPayload(
     createdAt: agent.createdAt.toISOString(),
     updatedAt: agent.updatedAt.toISOString(),
     lastUserMessageAt: agent.lastUserMessageAt ? agent.lastUserMessageAt.toISOString() : null,
-    status: agent.lifecycle,
-    activeTurn: agent.activeTurnId
-      ? {
-          turnId: agent.activeTurnId,
-          startedAt: agent.activeTurnStartedAt?.toISOString() ?? null,
-        }
-      : null,
-    capabilities: cloneCapabilities(agent.capabilities),
+    ...projectAgentStatusAndTurn(agent),
+    capabilities: projectCapabilities(agent),
     currentModeId: agent.currentModeId,
     availableModes: cloneAvailableModes(agent.availableModes),
     // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01.
@@ -278,11 +297,18 @@ function buildStoredStreamFacts(
   };
 }
 
-function visibleStoredBackgroundWork(
+/** Internal and archived records report no live activity. */
+function visibleStoredActivity(
   record: StoredAgentRecord,
-  summary: AgentSnapshotPayload["backgroundWork"],
-): AgentSnapshotPayload["backgroundWork"] {
-  return record.internal || record.archivedAt ? undefined : summary;
+  activity: Pick<AgentSnapshotPayload, "backgroundWork" | "waitingOn" | "localWaitingOn">,
+): Pick<AgentSnapshotPayload, "backgroundWork" | "waitingOn" | "localWaitingOn"> {
+  if (record.internal || record.archivedAt) return {};
+  const { backgroundWork, waitingOn, localWaitingOn } = activity;
+  return {
+    ...(backgroundWork ? { backgroundWork } : {}),
+    ...(waitingOn === undefined ? {} : { waitingOn }),
+    ...(localWaitingOn === undefined ? {} : { localWaitingOn }),
+  };
 }
 
 export function buildStoredAgentPayload(
@@ -290,6 +316,8 @@ export function buildStoredAgentPayload(
   validProviders: Iterable<AgentProvider>,
   effectiveOptionsFor: EffectiveOptionsResolver,
   backgroundWork?: AgentSnapshotPayload["backgroundWork"],
+  waitingOn?: number,
+  localWaitingOn?: number,
 ): AgentSnapshotPayload {
   const defaultCapabilities = {
     supportsStreaming: false,
@@ -313,7 +341,6 @@ export function buildStoredAgentPayload(
   const persistence = projectPersistenceHandleForWire(
     buildStoredPersistenceHandle(record, validProviders),
   );
-  const visibleBackgroundWork = visibleStoredBackgroundWork(record, backgroundWork);
 
   return {
     id: record.id,
@@ -331,7 +358,7 @@ export function buildStoredAgentPayload(
     updatedAt: updatedAt.toISOString(),
     lastUserMessageAt: lastUserMessageAt ? lastUserMessageAt.toISOString() : null,
     status: record.lastStatus,
-    ...(visibleBackgroundWork ? { backgroundWork: visibleBackgroundWork } : {}),
+    ...visibleStoredActivity(record, { backgroundWork, waitingOn, localWaitingOn }),
     capabilities: defaultCapabilities,
     currentModeId: record.lastModeId ?? null,
     availableModes: [],
@@ -364,6 +391,7 @@ export function toAgentListItemPayload(agent: AgentSnapshotPayload): AgentListIt
     effectiveThinkingOptionId: agent.effectiveThinkingOptionId,
     status: agent.status,
     ...(agent.backgroundWork ? { backgroundWork: agent.backgroundWork } : {}),
+    ...(agent.waitingOn === undefined ? {} : { waitingOn: agent.waitingOn }),
     cwd: agent.cwd,
     createdAt: agent.createdAt,
     updatedAt: agent.updatedAt,
@@ -492,9 +520,7 @@ function buildSerializableConfig(config: AgentSessionConfig): SerializableAgentC
     }
   }
   if (config.toolPolicy) {
-    serializable.toolPolicy = {
-      preapproved: config.toolPolicy.preapproved.map((grant) => ({ ...grant })),
-    };
+    serializable.toolPolicy = structuredClone(config.toolPolicy);
   }
   if (config.systemPrompt) {
     serializable.systemPrompt = config.systemPrompt;
@@ -552,14 +578,15 @@ function projectPersistenceHandleForWire(
   delete projected.metadata.pluginAppendSystemPrompt;
   delete projected.metadata.daemonAppendSystemPrompt;
   delete projected.metadata.paseoInstructionReceipt;
+  delete projected.metadata.claudePromptSnapshot;
   if (Object.keys(projected.metadata).length === 0) {
     delete projected.metadata;
   }
   return projected;
 }
 
-function cloneCapabilities(capabilities: AgentCapabilityFlags): AgentCapabilityFlags {
-  return { ...capabilities };
+function projectCapabilities(agent: ManagedAgent): AgentCapabilityFlags {
+  return { ...(agent.session?.capabilities ?? agent.capabilities) };
 }
 
 function cloneAvailableModes(modes: AgentMode[]): AgentMode[] {

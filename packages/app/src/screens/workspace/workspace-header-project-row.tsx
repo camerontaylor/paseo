@@ -7,7 +7,7 @@ import { WorkspaceHeaderBranches } from "@/screens/workspace/workspace-header-br
 
 /**
  * What sits beside the workspace name: on wide, the branch pair for a git checkout; otherwise the
- * project and host.
+ * project and host. A workspace with no project shows only the machine.
  *
  * Wide git checkouts show `<current branch> → <base branch>` in place of the project name. The
  * sidebar already groups workspaces by project, so the name repeats what is on screen, while the
@@ -35,7 +35,7 @@ export function WorkspaceHeaderProjectRow({
   serverId,
   branches,
 }: {
-  subtitle: string;
+  subtitle: string | null;
   isSubtitleDistinct: boolean;
   serverId: string;
   branches?: WorkspaceHeaderBranchesModel | null;
@@ -56,14 +56,18 @@ export function WorkspaceHeaderProjectRow({
       </View>
     );
   }
-  const showProject = isSubtitleDistinct || isCompact;
+  const showProject = subtitle !== null && (isSubtitleDistinct || isCompact);
   if (!showProject && !hostBadge) {
     return null;
   }
   return (
     <View style={styles.row}>
       {showProject ? (
-        <Text testID="workspace-header-subtitle" style={styles.project} numberOfLines={1}>
+        <Text
+          testID="workspace-header-subtitle"
+          style={[styles.project, isCompact ? styles.projectCompact : styles.projectWide]}
+          numberOfLines={1}
+        >
           {subtitle}
         </Text>
       ) : null}
@@ -85,12 +89,14 @@ const styles = StyleSheet.create((theme) => ({
   },
   project: {
     color: theme.colors.foregroundMuted,
-    fontSize: {
-      xs: theme.fontSize.sm,
-      md: theme.fontSize.base,
-    },
     flexShrink: 1,
     minWidth: 0,
+  },
+  projectCompact: {
+    fontSize: theme.fontSize.sm,
+  },
+  projectWide: {
+    fontSize: theme.fontSize.base,
   },
   separator: {
     color: theme.colors.foregroundExtraMuted,
