@@ -7,6 +7,10 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+  # FORK-LOCAL: lets .github/workflows/fork-ci.yml run this matrix on fork
+  # branches, which the main/pull_request triggers above never reach. Keep on
+  # an upstream merge; dropping it silently disables the fork's full CI.
+  workflow_call:
 
 # A newer push cancels the run still in progress on every ref except main,
 # because a full run costs about 200 runner-minutes against the org's 20
@@ -159,7 +163,7 @@ jobs:
   sdk-tests-windows:
     name: sdk-tests (windows-latest)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.sdk != 'false') }}
+    if: ${{ github.repository != 'camerontaylor/paseo' && !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.sdk != 'false') }}
     runs-on: windows-latest
     steps:
       - &windows_defender_exclusions
@@ -247,6 +251,13 @@ jobs:
       - name: Verify built-in plugins from built output
         run: node --test scripts/builtin-plugins-dist.test.mjs
 
+      # FORK: the fork imports @getpaseo/expo-two-way-audio statically in
+      # packages/app/src/audio/audio-engine.native.ts, where upstream requires it at
+      # runtime. Its declarations are built, not committed, and build:server does not
+      # build it, so the app workspace cannot typecheck without this step.
+      - name: Build the native audio module
+        run: npm run build --workspace=@getpaseo/expo-two-way-audio
+
       - name: Typecheck all packages
         run: npm run typecheck
 
@@ -322,6 +333,8 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' || needs.changes.outputs.hub != 'false') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - &server_capacity
         name: Log runner capacity
@@ -332,6 +345,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - &server_node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -361,6 +375,52 @@ jobs:
         name: Build server dependencies
         run: npm run build:server-deps
 
+      # Pin the shared v1 contract corpus and runtime together. Installed p199
+      # predates the Stop and Desktop tool-capability fixes.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
+        with:
+          repository: camerontaylor/jcode
+          ref: 8c79c1d29c5bf53784511df61e258dadae46a4e8
+          path: .jcode-e2e-source
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
+        with:
+          workspaces: .jcode-e2e-source
+          key: paseo-jcode-shared-session
+      - name: Build pinned jcode v1 acceptance runtime
+        if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
+        working-directory: .jcode-e2e-source
+        env:
+          CARGO_BUILD_RUSTC_WRAPPER: ""
+        # Build metadata deliberately does not watch HEAD as a Cargo input.
+        run: JCODE_BUILD_GIT_HASH="$(git rev-parse --short=9 HEAD)" cargo build --locked --bin jcode -j 2
+      - name: Replay pinned jcode v1 contract corpus
+        if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
+        env:
+          JCODE_ACP_FIXTURE_DIR: ${{ github.workspace }}/.jcode-e2e-source/tests/fixtures/acp
+        run: npm run test --workspace=@getpaseo/builtin-plugins -- jcode-provider/server/corpus-replay.test.ts --bail=1
+
+      - name: Run full live jcode v1 acceptance
+        if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
+        env:
+          JCODE_E2E_BINARY: ${{ github.workspace }}/.jcode-e2e-source/target/debug/jcode
+          JCODE_EXPECTED_PROVENANCE: 8c79c1d29
+          # Exercise explicit relative-root resolution as well as the full runner.
+          PASEO_CONSUMER_ROOT: .
+          JCODE_ACCEPTANCE_OUT_DIR: ${{ runner.temp }}/jcode-v1-acceptance
+        run: bash .jcode-e2e-source/scripts/live-acceptance/run-live-acceptance.sh
+
+      - name: Run jcode daemon integration
+        if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
+        env:
+          JCODE_E2E_BINARY: ${{ github.workspace }}/.jcode-e2e-source/target/debug/jcode
+        run: npm run test:integration:local --workspace=@getpaseo/server -- src/server/daemon-e2e/jcode-shared-session.local.e2e.test.ts --maxWorkers=1 --bail=1 --exclude '**/!(jcode-shared-session).local.e2e.test.ts'
+
       - name: Run server tests
         if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
         run: npm run test --workspace=@getpaseo/server
@@ -380,7 +440,7 @@ jobs:
   server-tests-windows:
     name: server-tests (windows-latest)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' || needs.changes.outputs.hub != 'false') }}
+    if: ${{ github.repository != 'camerontaylor/paseo' && !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' || needs.changes.outputs.hub != 'false') }}
     runs-on: windows-latest
     steps:
       - *server_capacity
@@ -405,7 +465,7 @@ jobs:
   server-integration-windows:
     name: server-integration (windows-latest)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false') }}
+    if: ${{ github.repository != 'camerontaylor/paseo' && !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false') }}
     runs-on: windows-latest
     steps:
       - *server_capacity
@@ -567,7 +627,7 @@ jobs:
   desktop-tests-windows:
     name: desktop-tests (windows-latest)
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.desktop != 'false') }}
+    if: ${{ github.repository != 'camerontaylor/paseo' && !cancelled() && (needs.changes.outputs.full != 'false' || needs.changes.outputs.desktop != 'false') }}
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:

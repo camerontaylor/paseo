@@ -34,6 +34,17 @@ const TTS_PREFETCH_SEGMENTS = 2;
 // one ends instead of waiting for the ack round trip.
 const TTS_VOICE_MAX_UNCONFIRMED_SEGMENTS = 2;
 const CLOSED_AUDIO_ID_TTL_MS = 10_000;
+const PLAYBACK_CONFIRMATION_TIMEOUT_MS = 120_000;
+
+export class AudioPlaybackError extends Error {
+  constructor(
+    public readonly reason: "interrupted" | "timeout" | "client_error",
+    message: string,
+  ) {
+    super(message);
+    this.name = "AudioPlaybackError";
+  }
+}
 
 function splitOversizedFragment(fragment: string, maxChars: number): string[] {
   const trimmed = fragment.trim();
@@ -194,12 +205,14 @@ export class TTSManager {
     scheduleNextSegments();
 
     const unconfirmed: Promise<void>[] = [];
+    // Voice mode runs ahead of confirmations, so a playback can fail while the next segment is
+    // still synthesizing.
+    const playbackFailures: unknown[] = [];
 
     try {
       for (const segment of segments) {
         if (abortSignal.aborted) {
-          this.logger.debug("Aborted before emitting segmented audio");
-          return;
+          throw new AudioPlaybackError("interrupted", "Speech playback interrupted");
         }
 
         const synthWaitStart = Date.now();
@@ -209,11 +222,16 @@ export class TTSManager {
         scheduleNextSegments();
 
         if (result.kind === "aborted") {
-          return;
+          throw new AudioPlaybackError("interrupted", "Speech playback interrupted");
         }
 
         if (result.kind === "error") {
           throw result.error;
+        }
+
+        if (playbackFailures.length > 0) {
+          this.destroySpeechStream(result.prepared.stream);
+          throw playbackFailures[0];
         }
 
         this.logger.info(
@@ -242,6 +260,10 @@ export class TTSManager {
             },
             `TTS segment ${segment.index} playback confirmed (emit+play ${Date.now() - emitStart}ms, total ${Date.now() - ttsStartMs}ms)`,
           );
+        });
+        // Handle the rejection now: it can land before this promise is awaited below.
+        void confirmed.catch((error: unknown) => {
+          playbackFailures.push(error);
         });
         unconfirmed.push(confirmed);
 
@@ -366,7 +388,8 @@ export class TTSManager {
 
   /**
    * Emits the segment's audio to the client. Resolves once the audio is sent; the returned
-   * promise resolves when the client has confirmed playback (or playback was cancelled).
+   * promise resolves when the client has confirmed playback, and rejects with an
+   * AudioPlaybackError when playback is interrupted, fails on the client or is never confirmed.
    */
   private async emitPreparedSegment(params: {
     prepared: PreparedTtsSegment;
@@ -385,6 +408,9 @@ export class TTSManager {
       playbackResolve = resolve;
       playbackReject = reject;
     });
+    // Cancellation/cleanup can reject while we are still collecting the stream.
+    // The rejection is rethrown by the await below once collection finishes.
+    void playbackPromise.catch(() => undefined);
 
     const pendingPlayback: PendingPlayback = {
       resolve: playbackResolve,
@@ -395,19 +421,25 @@ export class TTSManager {
 
     this.pendingPlaybacks.set(audioId, pendingPlayback);
 
+    let playbackTimeout: ReturnType<typeof setTimeout> | undefined;
+
     const onAbort = () => {
       this.logger.debug("Aborted while waiting for playback");
       pendingPlayback.streamEnded = true;
       pendingPlayback.pendingChunks = 0;
       this.pendingPlaybacks.delete(audioId);
       this.rememberClosedAudioId(audioId);
-      playbackResolve();
+      playbackReject(new AudioPlaybackError("interrupted", "Speech playback interrupted"));
       this.destroySpeechStream(stream);
     };
 
     abortSignal.addEventListener("abort", onAbort, { once: true });
+    if (abortSignal.aborted) onAbort();
 
     const cleanup = () => {
+      clearTimeout(playbackTimeout);
+      this.pendingPlaybacks.delete(audioId);
+      this.rememberClosedAudioId(audioId);
       abortSignal.removeEventListener("abort", onAbort);
       this.destroySpeechStream(stream);
     };
@@ -426,6 +458,18 @@ export class TTSManager {
         const fullBuffer = Buffer.concat(buffers);
         const chunkId = `${audioId}:0`;
         pendingPlayback.pendingChunks = 1;
+        playbackTimeout = setTimeout(() => {
+          playbackReject(
+            new AudioPlaybackError(
+              "timeout",
+              "Audio playback confirmation timed out; the client did not confirm audio output",
+            ),
+          );
+        }, PLAYBACK_CONFIRMATION_TIMEOUT_MS);
+        this.logger.info(
+          { audioId, chunkId, audioBytes: fullBuffer.length, format },
+          "Emitting TTS audio; waiting for playback confirmation",
+        );
 
         emitMessage({
           type: "audio_output",
@@ -451,11 +495,9 @@ export class TTSManager {
     } catch (error) {
       cleanup();
       if (abortSignal.aborted) {
-        this.logger.debug("Audio stream closed after abort");
-        return { played: Promise.resolve() };
+        throw new AudioPlaybackError("interrupted", "Speech playback interrupted");
       }
-      this.logger.error({ err: error }, "Error streaming audio");
-      this.pendingPlaybacks.delete(audioId);
+      this.logger.error({ err: error, audioId }, "Audio output failed");
       throw error;
     }
 
@@ -469,7 +511,7 @@ export class TTSManager {
    * Called when client confirms audio playback completed
    * Resolves the corresponding promise
    */
-  public confirmAudioPlayed(chunkId: string): void {
+  public confirmAudioPlayed(chunkId: string, error?: string): void {
     const [audioId] = chunkId.includes(":") ? chunkId.split(":") : [chunkId];
     const pending = this.pendingPlaybacks.get(audioId);
 
@@ -482,6 +524,13 @@ export class TTSManager {
         return;
       }
       this.logger.warn({ chunkId }, "Received confirmation for unknown audio ID");
+      return;
+    }
+
+    if (error !== undefined) {
+      pending.reject(new AudioPlaybackError("client_error", `Audio playback failed: ${error}`));
+      this.pendingPlaybacks.delete(audioId);
+      this.rememberClosedAudioId(audioId);
       return;
     }
 
@@ -508,7 +557,9 @@ export class TTSManager {
     );
 
     for (const [audioId, pending] of this.pendingPlaybacks.entries()) {
-      pending.resolve();
+      pending.reject(
+        new AudioPlaybackError("interrupted", `Speech playback interrupted: ${reason}`),
+      );
       this.pendingPlaybacks.delete(audioId);
       this.rememberClosedAudioId(audioId);
       this.logger.debug({ audioId }, "Cleared pending playback");

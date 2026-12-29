@@ -9,6 +9,7 @@ import {
   createTestCreationService,
   createTestProjectConfigResources,
 } from "./test-utils/session-stubs.js";
+import { EventEmitter } from "node:events";
 import { execSync } from "child_process";
 import {
   existsSync,
@@ -143,6 +144,7 @@ test("interruptAgentIfRunning rejects when graceful cancellation is refused", as
     agentManager: {
       getAgent: vi.fn(() => ({ id: agentId, provider: "codex", lifecycle: "running" })),
       hasInFlightRun: vi.fn(() => true),
+      isPeerRun: vi.fn(() => false),
       cancelAgentRun: vi.fn(async () => ({ status: "refused" as const })),
     },
   });
@@ -150,6 +152,21 @@ test("interruptAgentIfRunning rejects when graceful cancellation is refused", as
   await expect(asSessionInternals(session).interruptAgentIfRunning(agentId)).rejects.toThrow(
     "active run cancellation was not acknowledged",
   );
+});
+
+test("interruptAgentIfRunning leaves an observed shared turn running", async () => {
+  const agentId = "11111111-1111-4111-8111-111111111111";
+  const cancelAgentRun = vi.fn();
+  const session = createSessionForTest({
+    agentManager: {
+      getAgent: vi.fn(() => ({ id: agentId, provider: "codex", lifecycle: "running" })),
+      hasInFlightRun: vi.fn(() => true),
+      isPeerRun: vi.fn(() => true),
+      cancelAgentRun,
+    },
+  });
+  await asSessionInternals(session).interruptAgentIfRunning(agentId);
+  expect(cancelAgentRun).not.toHaveBeenCalled();
 });
 
 test("cancel_agent_request reports refusal only through its response", async () => {
@@ -186,6 +203,176 @@ test("cancel_agent_request reports refusal only through its response", async () 
       },
     },
   ]);
+});
+
+test("voice attach, abort, transport loss and detach never touch the agent", async () => {
+  const agentId = "11111111-1111-4111-8111-111111111111";
+  const messages: SessionOutboundMessage[] = [];
+  const mutating = {
+    cancelAgentRun: vi.fn(),
+    streamAgent: vi.fn(),
+    steerOrReplaceActiveTurn: vi.fn(),
+    replaceAgentRun: vi.fn(),
+    respondToPermission: vi.fn(),
+  };
+  const session = createSessionForTest({
+    messages,
+    agentManager: {
+      getAgent: vi.fn(() => ({ id: agentId, provider: "codex", lifecycle: "running" })),
+      ...mutating,
+    },
+  });
+
+  // Attach fails cleanly here (the test session has no speech providers), which
+  // is itself part of the contract: a failed attach must not disturb the run.
+  await session.handleMessage({ type: "set_voice_mode", enabled: true, agentId, requestId: "v1" });
+  await session.handleMessage({
+    type: "voice_audio_chunk",
+    audio: "AA==",
+    format: "audio/pcm;rate=16000;bits=16",
+    isLast: false,
+  });
+  await session.handleMessage({ type: "abort_request" });
+  await session.handleMessage({ type: "set_voice_mode", enabled: false, requestId: "v2" });
+
+  for (const [name, fn] of Object.entries(mutating)) {
+    expect(fn, name).not.toHaveBeenCalled();
+  }
+  // The stop still acknowledges so the client's detach completes.
+  expect(messages).toContainEqual(
+    expect.objectContaining({
+      type: "set_voice_mode_response",
+      payload: expect.objectContaining({ requestId: "v2", enabled: false, accepted: true }),
+    }),
+  );
+});
+
+test("successful voice attach, STT failure and transport loss preserve work and scope receipts", async () => {
+  class SpeechStream extends EventEmitter {
+    requiredSampleRate = 16000;
+    async connect() {}
+    appendPcm16() {}
+    commit() {}
+    clear() {}
+    close() {
+      this.removeAllListeners();
+    }
+    flush() {}
+    reset() {}
+  }
+  const agentId = "11111111-1111-4111-8111-111111111111";
+  const permission = { id: "pending-permission" };
+  const child = { id: "child", lifecycle: "running" };
+
+  const agent = {
+    id: agentId,
+    provider: "codex",
+    lifecycle: "running",
+    activeForegroundTurnId: "running-turn",
+    config: {},
+    pendingPermissions: new Map([[permission.id, permission]]),
+  };
+  const mutations = {
+    cancelAgentRun: vi.fn(),
+    reloadAgentSession: vi.fn(),
+    replaceAgentRun: vi.fn(),
+    respondToPermission: vi.fn(),
+
+    archiveAgent: vi.fn(),
+    clearAgentHistory: vi.fn(),
+    streamAgent: vi.fn(),
+  };
+  const recognizer = new SpeechStream();
+  const detector = new SpeechStream();
+  const messages: SessionOutboundMessage[] = [];
+  const listForAttachment = vi.fn(async () => []);
+  const session = createSessionForTest({
+    messages,
+    voiceOwner: "principal/client",
+    messageReceipts: { send: (input) => input.send(async () => {}), listForAttachment },
+    agentManager: {
+      getAgent: vi.fn((id: string) => (id === child.id ? child : agent)),
+      listAgents: vi.fn(() => [agent, child]),
+      waitForAgentClose: vi.fn(async () => {}),
+      ...mutations,
+    },
+    stt: { id: "local", createSession: () => recognizer },
+    voice: { turnDetection: { id: "local", createSession: () => detector } },
+    voiceBridge: { registerVoiceSpeakHandler: () => "generation" },
+  });
+  const source = {};
+  session.updateClientCapabilities({ [CLIENT_CAPS.ownedSubscriptions]: true }, source);
+  const attach = {
+    type: "set_voice_mode" as const,
+    enabled: true,
+    agentId,
+    attachmentId: "attachment",
+    requestId: "attach",
+  };
+  await session.handleMessage(attach, source);
+  expect(messages).toContainEqual(
+    expect.objectContaining({
+      type: "set_voice_mode_response",
+      payload: expect.objectContaining({ accepted: true, generation: "generation" }),
+    }),
+  );
+  await session.handleMessage(
+    {
+      type: "voice.input.receipts.read.request",
+      agentId,
+      attachmentId: "attachment",
+      generation: "generation",
+      requestId: "receipts",
+    },
+    source,
+  );
+  expect(listForAttachment).toHaveBeenCalledWith({
+    agentId,
+    attachmentId: "attachment",
+    voiceOwner: "principal/client",
+  });
+  recognizer.emit("error", new Error("recognizer failed"));
+  await session.handleMessage(
+    { type: "abort_request", attachmentId: "attachment", generation: "generation" },
+    source,
+  );
+  await session.handleMessage({ ...attach, enabled: false, generation: "generation" }, source);
+  await session.handleMessage(attach, source);
+  session.clearAgentTimelineSubscription(source);
+  await vi.waitFor(() => expect(recognizer.listenerCount("transcript")).toBe(0));
+  expect(agent.activeForegroundTurnId).toBe("running-turn");
+  expect([...agent.pendingPermissions.values()]).toEqual([permission]);
+  expect(child).toEqual({ id: "child", lifecycle: "running" });
+  for (const method of Object.values(mutations)) expect(method).not.toHaveBeenCalled();
+  await session.cleanup();
+});
+
+test.each([
+  { type: "agent.side_conversation.ask.request", question: "What happened?", threadId: "thread" },
+  { type: "agent.side_conversation.timeline.get.request", threadId: "thread" },
+  { type: "agent.side_conversation.list.request" },
+] as const)("returns a correlated error for retired RPC $type", async (request) => {
+  const messages: SessionOutboundMessage[] = [];
+  const session = createSessionForTest({ messages, agentManager: {} });
+
+  await session.handleMessage({
+    ...request,
+    parentAgentId: "11111111-1111-4111-8111-111111111111",
+    requestId: "legacy-side-request",
+  });
+
+  expect(messages).toEqual([
+    {
+      type: "rpc_error",
+      payload: {
+        requestId: "legacy-side-request",
+        requestType: request.type,
+        error: "Side conversations have been removed.",
+        code: "handler_error",
+      },
+    },
+  ]);
+  await session.cleanup();
 });
 
 test("legacy cancel_agent_request reports refusal through the activity log", async () => {
@@ -321,6 +508,10 @@ interface SessionForTestOptions {
   workspaceRuntimeStore?: WorkspaceRuntimeStore;
   sendToSource?: SessionOptions["onMessageToSource"];
   clientId?: string;
+  voiceOwner?: SessionOptions["voiceOwner"];
+  voiceBridge?: SessionOptions["voiceBridge"];
+  messageReceipts?: SessionOptions["messageReceipts"];
+  clientCapabilities?: Record<string, unknown>;
   permissions?: readonly DaemonPermission[];
   agentManager?: { [K in keyof SessionOptions["agentManager"]]?: unknown };
   agentStorage?: { [K in keyof SessionOptions["agentStorage"]]?: unknown };
@@ -344,6 +535,7 @@ interface SessionForTestOptions {
   workspaceRegistry?: { get: ReturnType<typeof vi.fn> };
   projectRegistry?: Partial<SessionOptions["projectRegistry"]>;
   terminalManager?: SessionOptions["terminalManager"];
+  serviceProxy?: SessionOptions["serviceProxy"];
   scriptRuntimeStore?: SessionOptions["scriptRuntimeStore"];
   getDaemonTcpPort?: () => number | null;
   getDaemonTcpHost?: () => string | null;
@@ -367,7 +559,6 @@ interface SessionForTestOptions {
   filesystem?: SessionOptions["filesystem"];
   agentMessages?: SessionOptions["agentMessages"];
   agentQueue?: AgentQueueBackend;
-  messageReceipts?: SessionOptions["messageReceipts"];
 }
 
 function createSessionForTest(options: SessionForTestOptions = {}): Session {
@@ -411,6 +602,9 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     creationService: createTestCreationService(),
     ...createTestProjectConfigResources(),
     clientId: options.clientId ?? "test-client",
+    voiceOwner: options.voiceOwner,
+    voiceBridge: options.voiceBridge,
+    clientCapabilities: options.clientCapabilities,
     onMessage: (message) => messages.push(message),
     ...(options.targetedMessages
       ? {
@@ -422,7 +616,6 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
             messages.push(message),
         }),
     onBinaryMessage: createBinaryMessageHandler(options.binaryMessages),
-    clientCapabilities: options.clientCapabilities,
     logger,
     downloadTokenStore: options.downloadTokenStore ?? asDownloadTokenStore(),
     pushNotifications: options.pushNotifications ?? asPushNotifications(),
@@ -484,6 +677,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     providerSnapshotManager:
       options.providerSnapshotManager ?? createProviderSnapshotManagerStub().manager,
     hubExecutionAgents: options.hubExecutionAgents,
+    serviceProxy: options.serviceProxy,
     scriptRuntimeStore: options.scriptRuntimeStore,
     getDaemonTcpPort: options.getDaemonTcpPort,
     getDaemonTcpHost: options.getDaemonTcpHost,
@@ -1042,6 +1236,30 @@ describe("session authorization permissions", () => {
           requestId: "restricted-ping",
           requestType: "ping",
           error: "Session is not authorized for ping",
+          code: "access_denied",
+        },
+      },
+    ]);
+  });
+
+  test("rejects a base-ref change without workspace.write", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({ permissions: ["hub.execute"], messages });
+
+    await session.handleMessage({
+      type: "checkout.base_ref.set.request",
+      requestId: "base-ref-denied",
+      cwd: "/tmp/repo",
+      baseRef: "origin/main",
+    });
+
+    expect(messages).toEqual([
+      {
+        type: "rpc_error",
+        payload: {
+          requestId: "base-ref-denied",
+          requestType: "checkout.base_ref.set.request",
+          error: "Session is not authorized for checkout.base_ref.set.request",
           code: "access_denied",
         },
       },
@@ -6064,7 +6282,6 @@ describe("agent config setters", () => {
       waitForAgentClose: vi.fn().mockResolvedValue(undefined),
       getAgent: vi.fn(() => ({ id: "agent-1" })),
       assertSettingsMutationAllowedDuringSwitch: vi.fn(),
-      waitForProviderSwitchUnlessAborted: vi.fn(async () => undefined),
       ...overrides,
     };
   }
@@ -7053,6 +7270,7 @@ test("resumes an unloaded unarchived stored agent to list commands instead of us
       getAgent: () => undefined,
       getRegisteredProviderIds: () => ["opencode"],
       reconcilePendingProviderSwitch: async () => undefined,
+      restoresSessionConfig: () => false,
       resumeAgentFromPersistence,
       listDraftCommands,
     },
@@ -8507,6 +8725,7 @@ describe("session agent_update and agent_stream ordering", () => {
         effectiveOptionsFor: () => ({}),
         waitForAgentClose: async () => undefined,
         reconcilePendingProviderSwitch: async () => undefined,
+        restoresSessionConfig: () => false,
         resumeAgentFromPersistence: async () => makeRaceManagedAgent(storedRecord),
         unarchiveSnapshot: async () => false,
         notifyAgentState: () => {},

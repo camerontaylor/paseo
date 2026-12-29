@@ -2,6 +2,7 @@ import {
   isSyntheticPrRemote,
   readRepoRefsSnapshot,
   sortGitRemoteNames,
+  type GitConfigSnapshot,
   type RepoRefsSnapshot,
 } from "../git-metadata/index.js";
 import { buildBackgroundFetchEnvOverlay } from "../server/workspace-git-fetch.js";
@@ -212,6 +213,23 @@ function defaultBranchName(s: RepoRefsSnapshot, defaultBaseRef: string): string 
   );
 }
 
+const PASEO_BASE_BRANCH_CONFIG_KEY = "paseo.baseBranch";
+
+/** The base a plain checkout's repository was told to compare against, if any. */
+async function configuredBaseRef(
+  cwd: string,
+  git: RunGitCommand,
+  config?: GitConfigSnapshot | null,
+): Promise<string | null> {
+  if (config) return config.get(PASEO_BASE_BRANCH_CONFIG_KEY);
+  const result = await git(["config", "--get", PASEO_BASE_BRANCH_CONFIG_KEY], {
+    cwd,
+    acceptExitCodes: [0, 1],
+  });
+  const value = result.stdout.trim();
+  return result.exitCode === 0 && value.length > 0 ? value : null;
+}
+
 /** The name of the branch the repository's default base ref stands for. */
 export async function resolveRepositoryDefaultBranch(
   cwd: string,
@@ -220,8 +238,11 @@ export async function resolveRepositoryDefaultBranch(
     readonly remotes?: readonly string[];
     readonly refsSnapshot?: RepoRefsSnapshot | null;
     readonly currentBranch?: string | null;
+    readonly config?: GitConfigSnapshot | null;
   },
 ): Promise<string | null> {
+  const configured = await configuredBaseRef(cwd, git, options?.config);
+  if (configured) return configured;
   const s = options?.refsSnapshot ?? (await readRefs(cwd, git, options?.remotes));
   const ref = await defaultRef(cwd, s, git, options?.currentBranch);
   return ref ? defaultBranchName(s, ref) : null;
@@ -409,11 +430,14 @@ export async function resolveCheckoutBase(
     currentBranch: string | null;
     remotes?: readonly string[];
     refsSnapshot?: RepoRefsSnapshot | null;
+    config?: GitConfigSnapshot | null;
   },
   git: RunGitCommand = runGitCommand,
 ): Promise<CheckoutBase> {
   const s = checkout.refsSnapshot ?? (await readRefs(cwd, git, checkout.remotes));
-  const defaultBaseRef = await defaultRef(cwd, s, git, checkout.currentBranch);
+  const configured =
+    checkout.storedBaseRef === null ? await configuredBaseRef(cwd, git, checkout.config) : null;
+  const defaultBaseRef = configured ?? (await defaultRef(cwd, s, git, checkout.currentBranch));
   const baseRef =
     checkout.storedBaseRef ?? (defaultBaseRef ? defaultBranchName(s, defaultBaseRef) : null);
   const exactComparisonBase = baseRef

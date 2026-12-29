@@ -124,6 +124,13 @@ function resolveVariant(appVariant, isAndroidNightly) {
   return variants[appVariant] ?? variants.production;
 }
 
+// The fork stamps its own build version into package.json, so every path falls back to it.
+function resolveVersionInput(config, isMobileNightly) {
+  const declared = config?.version ?? pkg.version;
+  if (!isMobileNightly) return declared;
+  return readTrimmedEnv("PASEO_NIGHTLY_VERSION") ?? declared;
+}
+
 module.exports = ({ config } = {}) => {
   const appVariant = process.env.APP_VARIANT ?? "production";
   const isFdroidBuild = process.env.PASEO_FDROID_BUILD === "1";
@@ -133,9 +140,7 @@ module.exports = ({ config } = {}) => {
   const isAndroidNightly = process.env.PASEO_ANDROID_NIGHTLY === "1";
   const isMobileNightly = isIosNightly || isAndroidNightly;
 
-  const nightlyVersionInput = isMobileNightly
-    ? (readTrimmedEnv("PASEO_NIGHTLY_VERSION") ?? config?.version ?? pkg.version)
-    : (config?.version ?? pkg.version);
+  const nightlyVersionInput = resolveVersionInput(config, isMobileNightly);
   const nightlyCommit = readTrimmedEnv("PASEO_NIGHTLY_COMMIT");
 
   const buildProfile = resolveBuildProfile(isFdroidBuild);
@@ -148,7 +153,12 @@ module.exports = ({ config } = {}) => {
   return {
     name: variant.name,
     slug: "voice-mobile",
-    version: appConfigVersion.version,
+    // FORK (2ba7b8a31, "Unify fork versions across platform artifacts"): every artifact
+    // reports the stamped package version, so a `-mine.N` build is identifiable in the app.
+    // Upstream uses appConfigVersion.version, which reduces `0.22.4-mine.1` to `0.22.4`.
+    // Mobile Nightly still takes upstream's value, because iOS pins it to NIGHTLY_IOS_APP_VERSION
+    // and the fork does not build mobile Nightly at all.
+    version: isMobileNightly ? appConfigVersion.version : pkg.version,
     orientation: "default",
     icon: "./assets/images/icon.png",
     scheme: "paseo",
@@ -160,6 +170,11 @@ module.exports = ({ config } = {}) => {
       infoPlist: {
         NSMicrophoneUsageDescription: "This app needs access to the microphone for voice commands.",
         ITSAppUsesNonExemptEncryption: false,
+        // iOS requires a numeric marketing version; About uses the stamped app manifest.
+        // `native` is null for a Web/Desktop Nightly version, which has no native numbers.
+        ...(appConfigVersion.native && pkg.version !== appConfigVersion.native.appVersion
+          ? { CFBundleShortVersionString: appConfigVersion.native.appVersion }
+          : {}),
       },
       bundleIdentifier: variant.packageId,
       ...(variant.googleServiceInfoPlist

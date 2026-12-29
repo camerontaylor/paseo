@@ -165,6 +165,140 @@ describe("TTSManager", () => {
     await task;
   });
 
+  it("destroys prefetched streams after abort", async () => {
+    const destroyed: string[] = [];
+    const tts: TextToSpeechProvider = {
+      async synthesizeSpeech(text: string): Promise<{ stream: Readable; format: string }> {
+        const stream = new Readable({
+          read() {
+            this.push(Buffer.from(text));
+            this.push(null);
+          },
+        });
+        const destroySpy = vi.spyOn(stream, "destroy").mockImplementation(function (
+          this: Readable,
+          error?: Error,
+        ) {
+          destroyed.push(text);
+          return Readable.prototype.destroy.call(this, error);
+        });
+        void destroySpy;
+        return {
+          stream,
+          format: "pcm;rate=24000",
+        };
+      },
+    };
+
+    const manager = new TTSManager("s1", pino({ level: "silent" }), tts);
+    const abort = new AbortController();
+    let firstChunkId: string | null = null;
+
+    const task = manager.generateAndWaitForPlayback(
+      [
+        "First sentence that is long enough to stand alone in the first synthesized group.",
+        "Second sentence that should be prefetched and then discarded after abort is requested.",
+        "Third sentence that should also be cleaned up if it was prefetched before the abort.",
+      ].join(" "),
+      (msg) => {
+        if (msg.type === "audio_output" && firstChunkId === null) {
+          firstChunkId = msg.payload.id;
+        }
+      },
+      abort.signal,
+      true,
+    );
+
+    await vi.waitFor(() => {
+      expect(firstChunkId).not.toBeNull();
+    });
+
+    const interrupted = expect(task).rejects.toThrow("Speech playback interrupted");
+    abort.abort();
+
+    await interrupted;
+    await vi.waitFor(() => {
+      expect(destroyed.length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it("rejects missing playback acknowledgements and permits a later speech call", async () => {
+    vi.useFakeTimers();
+    try {
+      const manager = new TTSManager("s1", pino({ level: "silent" }), new FakeTts());
+      const emitted = vi.fn();
+      const task = manager.generateAndWaitForPlayback(
+        "hello",
+        emitted,
+        new AbortController().signal,
+        true,
+      );
+      const failure = expect(task).rejects.toThrow("Audio playback confirmation timed out");
+      await vi.waitFor(() => expect(emitted).toHaveBeenCalledOnce());
+      await vi.advanceTimersByTimeAsync(120_000);
+      await failure;
+
+      await manager.generateAndWaitForPlayback(
+        "recovered",
+        (msg) => {
+          if (msg.type === "audio_output") manager.confirmAudioPlayed(msg.payload.id);
+        },
+        new AbortController().signal,
+        true,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("propagates client playback failures to the speech caller", async () => {
+    const manager = new TTSManager("s1", pino({ level: "silent" }), new FakeTts());
+    await expect(
+      manager.generateAndWaitForPlayback(
+        "hello",
+        (msg) => {
+          if (msg.type === "audio_output") {
+            manager.confirmAudioPlayed(msg.payload.id, "native output unavailable");
+          }
+        },
+        new AbortController().signal,
+        true,
+      ),
+    ).rejects.toThrow("Audio playback failed: native output unavailable");
+  });
+
+  it("rejects canceled playback rather than returning speech success", async () => {
+    const manager = new TTSManager("s1", pino({ level: "silent" }), new FakeTts());
+    await expect(
+      manager.generateAndWaitForPlayback(
+        "hello",
+        () => manager.cancelPendingPlaybacks("client disconnected"),
+        new AbortController().signal,
+        true,
+      ),
+    ).rejects.toThrow("Speech playback interrupted: client disconnected");
+  });
+
+  it("rejects a disconnected output sink and releases its playback timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const manager = new TTSManager("s1", pino({ level: "silent" }), new FakeTts());
+      await expect(
+        manager.generateAndWaitForPlayback(
+          "hello",
+          () => {
+            throw new Error("Voice output has no connected client");
+          },
+          new AbortController().signal,
+          true,
+        ),
+      ).rejects.toThrow("Voice output has no connected client");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not emit unhandled rejections when stream iteration fails", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
@@ -276,8 +410,9 @@ describe("TTSManager playback pipelining", () => {
     const third = streams.get("Three.");
     expect(third?.readableDidRead).toBe(false);
     expect(third?.destroyed).toBe(false);
+    const interrupted = expect(task).rejects.toThrow("Speech playback interrupted");
     abort.abort();
-    await task;
+    await interrupted;
     expect(third?.destroyed).toBe(true);
   });
 
@@ -326,7 +461,25 @@ describe("TTSManager playback pipelining", () => {
   it("cancelPendingPlaybacks releases both outstanding segments", async () => {
     const { manager, task, waitForAudio } = start(true, "One. Two.");
     await waitForAudio(2);
+    const interrupted = expect(task).rejects.toThrow("Speech playback interrupted: interrupt");
     manager.cancelPendingPlaybacks("interrupt");
-    await task;
+    await interrupted;
+  });
+
+  it("does not emit the next sentence after an earlier playback failed", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { manager, ids, task, waitForAudio } = start(true, "One. Two.", {
+      async synthesizeSpeech(text) {
+        if (text === "Two.") await gate.promise;
+        return new FakeTts().synthesizeSpeech();
+      },
+    });
+    const failed = expect(task).rejects.toThrow("Audio playback failed: native output unavailable");
+    await waitForAudio(1);
+    manager.confirmAudioPlayed(ids[0], "native output unavailable");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    gate.resolve();
+    await failed;
+    expect(ids).toHaveLength(1);
   });
 });

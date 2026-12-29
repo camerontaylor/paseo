@@ -1,5 +1,6 @@
 import { useLocalSearchParams } from "expo-router";
 import { useMemo } from "react";
+import { parseInitialChangeRequest } from "@/screens/project-pull-requests/model";
 import { HostRouteBootstrapBoundary } from "@/components/host-route-bootstrap-boundary";
 import {
   ComposerEditingScope,
@@ -18,6 +19,7 @@ export default function NewWorkspaceRoute() {
     name?: string;
     projectId?: string;
     draftId?: string;
+    changeRequest?: string;
     noProject?: string;
   }>();
   const serverId = typeof params.serverId === "string" ? params.serverId : "";
@@ -25,6 +27,7 @@ export default function NewWorkspaceRoute() {
   const displayName = typeof params.name === "string" ? params.name : undefined;
   const projectId = typeof params.projectId === "string" ? params.projectId : undefined;
   const draftId = typeof params.draftId === "string" ? params.draftId : undefined;
+  const initialChangeRequest = parseInitialChangeRequest(params.changeRequest);
   const noProject = params.noProject === "1";
   const screenKey = JSON.stringify([
     serverId,
@@ -32,6 +35,7 @@ export default function NewWorkspaceRoute() {
     displayName ?? null,
     projectId ?? null,
     draftId ?? null,
+    params.changeRequest ?? null,
     noProject,
   ]);
 
@@ -54,6 +58,7 @@ export default function NewWorkspaceRoute() {
             displayName={displayName}
             projectId={projectId}
             draftId={draftId}
+            initialChangeRequest={initialChangeRequest}
             noProject={noProject}
           />
         </ComposerEditingScope>

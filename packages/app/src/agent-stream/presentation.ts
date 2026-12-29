@@ -68,6 +68,12 @@ const NO_COLLAPSED_TURNS: StreamPresentation["turns"] = collapseTurns({
   previousSummaryRowsByHostId: new Map(),
 });
 
+/** Find and scrolling address a plugin row by the source it replaces. */
+export function getStreamItemMessageId(item: StreamItem): string {
+  if (item.kind === "plugin") return item.source?.id ?? item.id;
+  return item.id;
+}
+
 function isLatestTurnOpenInStream(
   tail: readonly StreamItem[],
   head: readonly StreamItem[],

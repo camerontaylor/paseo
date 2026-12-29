@@ -34,6 +34,7 @@ import Maximize from "lucide-react-native/icons/maximize";
 import Minimize from "lucide-react-native/icons/minimize";
 import Plus from "lucide-react-native/icons/plus";
 import X from "lucide-react-native/icons/x";
+import Search from "lucide-react-native/icons/search";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import Animated from "react-native-reanimated";
 import { useTranslation } from "react-i18next";
@@ -56,7 +57,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useShortcutKeys } from "@/keyboard";
 import { useActionHandler, useActionScope } from "@/actions";
 import { WORKSPACE_SECONDARY_HEADER_HEIGHT, useIsCompactFormFactor } from "@/constants/layout";
-import { CONTROL_HEIGHTS } from "@/components/ui/control-geometry";
+import { CONTROL_HEIGHTS, TOOLBAR_CONTROL_SIZES } from "@/components/ui/control-geometry";
 import type { ShortcutKey } from "@/utils/format-shortcut";
 import { Shortcut } from "@/components/ui/shortcut";
 import { useWorkspaceTabLayout } from "@/screens/workspace/use-workspace-tab-layout";
@@ -104,7 +105,7 @@ import { useSessionStore } from "@/stores/session-store";
 import { usePostUnarchiveRevealHold } from "@/screens/workspace/post-unarchive-reveal-holds";
 
 const DROPDOWN_WIDTH = 220;
-const DEFAULT_INLINE_ADD_BUTTON_RESERVED_WIDTH = 36;
+const DEFAULT_INLINE_ADD_BUTTON_RESERVED_WIDTH = 36 + TOOLBAR_CONTROL_SIZES.pointer;
 const PANE_SPLIT_ACTIONS_HORIZONTAL_PADDING = 2;
 const PANE_SPLIT_ACTIONS_OUTER_MARGIN =
   paneContentToolbarTrailingPadding(false, "glyph") - PANE_SPLIT_ACTIONS_HORIZONTAL_PADDING;
@@ -136,6 +137,7 @@ const AGENT_TOOLTIP_TITLE_MAX_LENGTH = 80;
 
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
 const ThemedX = withUnistyles(X);
+const ThemedSearch = withUnistyles(Search);
 const ThemedCopy = withUnistyles(Copy);
 
 const ThemedRotateCw = withUnistyles(RotateCw);
@@ -439,6 +441,8 @@ function TabContextMenuItem({
         return <ThemedPencil size={16} uniProps={mutedColorMapping} />;
       case "x":
         return <ThemedX size={16} uniProps={mutedColorMapping} />;
+      case "search":
+        return <ThemedSearch size={16} uniProps={mutedColorMapping} />;
       default:
         return undefined;
     }
@@ -1348,6 +1352,8 @@ function ResolvedWorkspaceDesktopTabsRow({
       reloadAgent: t("workspace.tabs.menu.reloadAgent"),
       reloadAgentTooltip: t("workspace.tabs.menu.reloadAgentTooltip"),
       close: t("workspace.tabs.menu.close"),
+      viewArtifacts: t("workspace.tabs.menu.viewArtifacts", { defaultValue: "View artifacts" }),
+      findInChat: t("workspace.tabs.menu.findInChat"),
     }),
     [t],
   );

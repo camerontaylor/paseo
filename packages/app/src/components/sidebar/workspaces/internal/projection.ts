@@ -548,15 +548,26 @@ function resolveWorkspacesSectionLayout({
 function aggregateCollapsedProjectStatus(
   workspaces: readonly SidebarWorkspacePlacement[],
   entriesByKey: ReadonlyMap<string, SidebarWorkspaceEntry>,
-): SidebarStateBucket {
+): { bucket: SidebarStateBucket; enteredAt: number | null } {
   const buckets: SidebarStateBucket[] = [];
+  const entries: SidebarWorkspaceEntry[] = [];
   for (const placement of workspaces) {
     const entry = entriesByKey.get(placement.workspaceKey);
     if (entry) {
       buckets.push(entry.statusBucket);
+      entries.push(entry);
     }
   }
-  return aggregateSidebarStateBuckets(buckets);
+  const bucket = aggregateSidebarStateBuckets(buckets);
+  // The pulse runs for a minute from the moment the project entered this status, so a collapsed
+  // project takes the most recent arrival among the workspaces that put it there.
+  let enteredAt: number | null = null;
+  for (const entry of entries) {
+    if (entry.statusBucket !== bucket || !entry.statusEnteredAt) continue;
+    const at = entry.statusEnteredAt.getTime();
+    if (enteredAt === null || at > enteredAt) enteredAt = at;
+  }
+  return { bucket, enteredAt };
 }
 
 export function collectVisibleKeys(
@@ -1153,7 +1164,8 @@ function buildProjectModeBody(args: {
           kind: "icon",
           viewKey: project.viewKey,
           uri: projectIconForViewKey(input.icons, project.viewKey),
-          status: aggregateStatus,
+          status: aggregateStatus?.bucket ?? null,
+          statusEnteredAt: aggregateStatus?.enteredAt ?? null,
         },
         fold: { kind: "project", viewKey: project.viewKey },
         collapsed,

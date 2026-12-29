@@ -71,6 +71,7 @@ import {
   toWireDaemonConfig,
   type DaemonConfigStore,
   type MutableDaemonConfig,
+  type ProviderRename,
 } from "./daemon-config-store.js";
 import {
   type ServerInfoStatusPayload,
@@ -837,7 +838,18 @@ export class VoiceAssistantWebSocketServer {
   private dictation!: {
     finalTimeoutMs?: number;
   } | null;
-  private readonly voiceSpeakHandlers = new Map<string, VoiceSpeakHandler>();
+  private readonly voiceSpeakHandlers = new Map<
+    string,
+    {
+      principalId: string;
+      clientId: string;
+      attachmentId: string;
+      generation: string;
+      handler: VoiceSpeakHandler;
+      revoke: () => void;
+    }
+  >();
+  private readonly spokenTurns = new Map<string, string>();
   private readonly voiceCallerContexts = new Map<string, VoiceCallerContext>();
   private readonly workspaceSetupObservation = new WorkspaceSetupObservation();
   private readonly workspaceSetupRuntime: WorkspaceSetupRuntime;
@@ -863,6 +875,8 @@ export class VoiceAssistantWebSocketServer {
   private eventLoopDelayMonitor: ReturnType<typeof monitorEventLoopDelay> | null = null;
   private unsubscribeSpeechReadiness: (() => void) | null = null;
   private unsubscribeDaemonConfigChange: (() => void) | null = null;
+  /** Provider renames migrate agent records in order, and a close drains what is queued. */
+  private providerRenameMigration: Promise<void> = Promise.resolve();
   private unsubscribePasswordChange: (() => void) | null = null;
   private unsubscribeTerminalActivity: (() => void) | null = null;
   private unsubscribeWorkspaceMutations: (() => void) | null = null;
@@ -1159,8 +1173,14 @@ export class VoiceAssistantWebSocketServer {
       providerSnapshotManager: this.providerSnapshotManager,
       updateProviderRegistry: (state) => this.agentManager.updateProviderRegistry(state),
     });
-    const unsubscribeChange = this.daemonConfigStore.onChange((config) => {
+    const unsubscribeChange = this.daemonConfigStore.onChange((config, details) => {
+      // Live agents move first: the registry already knows the new id, and repointing them
+      // before storage means a persistence flush cannot write the old id back.
+      for (const rename of details.renamedProviders) {
+        this.agentManager.renameProviderOnLiveAgents(rename.from, rename.to);
+      }
       this.broadcastDaemonConfigChanged(config);
+      this.enqueueProviderRenameMigration([...details.renamedProviders]);
     });
     this.unsubscribeDaemonConfigChange = () => {
       unsubscribeProviderConfig();
@@ -1565,6 +1585,8 @@ export class VoiceAssistantWebSocketServer {
     this.unsubscribeSpeechReadiness = null;
     this.unsubscribeDaemonConfigChange?.();
     this.unsubscribeDaemonConfigChange = null;
+    // Drain queued migrations so a pending rename cannot write storage after teardown.
+    await this.providerRenameMigration;
     this.unsubscribePasswordChange?.();
     this.unsubscribePasswordChange = null;
     this.unsubscribeTerminalActivity?.();
@@ -1657,14 +1679,15 @@ export class VoiceAssistantWebSocketServer {
     sockets: Iterable<WebSocketLike>,
     message: WSOutboundMessage,
     reportRejection = false,
-  ): void {
+  ): number {
     const prepared = this.prepareJsonDelivery(sockets, message, reportRejection);
-    if (!prepared) return;
+    if (!prepared) return 0;
     for (const ws of prepared.sockets) {
       this.sendFrameToClient(ws, prepared.payload, prepared.bytes, () => {
         this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
       });
     }
+    return prepared.sockets.length;
   }
 
   private prepareJsonDelivery(
@@ -1897,8 +1920,16 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
-  private sendToConnection(connection: SessionConnection, message: WSOutboundMessage): void {
-    this.sendMessageToSockets(connection.sockets, message);
+  /** True when a socket on this connection is open, not merely retained across a reconnect. */
+  private hasOpenSocket(connection: SessionConnection): boolean {
+    for (const ws of connection.sockets) {
+      if (ws.readyState === 1) return true;
+    }
+    return false;
+  }
+
+  private sendToConnection(connection: SessionConnection, message: WSOutboundMessage): boolean {
+    return this.sendMessageToSockets(connection.sockets, message) > 0;
   }
 
   private sendBinaryToConnection(connection: SessionConnection, frame: Uint8Array): void {
@@ -2028,7 +2059,14 @@ export class VoiceAssistantWebSocketServer {
         if (!connection) {
           return;
         }
-        this.sendToConnection(connection, wrapSessionMessage(msg));
+        const sent = this.sendToConnection(connection, wrapSessionMessage(msg));
+        // A relay connection keeps its socket across a reconnect, and upstream now preserves
+        // frames rather than reporting the send as failed, so a delivered-looking send is not
+        // evidence of a listener. Voice output must still fail fast with nobody attached: its
+        // playback waits on an acknowledgement that would never arrive.
+        if (msg.type === "audio_output" && (!sent || !this.hasOpenSocket(connection))) {
+          throw new Error("Voice output has no connected client");
+        }
       },
       onMessageToSource: async (source, msg) => {
         if (!connection || !connection.sockets.has(source as WebSocketLike)) {
@@ -2195,20 +2233,48 @@ export class VoiceAssistantWebSocketServer {
         turnDetection: () => this.speech?.resolveTurnDetection() ?? null,
       },
       voiceBridge: {
-        registerVoiceSpeakHandler: (agentId, handler) => {
-          if (this.voiceSpeakHandlers.has(agentId))
-            throw new Error("Voice mode is already active for this agent");
-          this.voiceSpeakHandlers.set(agentId, handler);
+        registerVoiceSpeakHandler: (agentId, attachmentId, handler, revoke) => {
+          const previous = this.voiceSpeakHandlers.get(agentId);
+          if (
+            previous &&
+            (previous.principalId !== options.principalId ||
+              previous.clientId !== options.clientId ||
+              previous.attachmentId !== attachmentId)
+          )
+            throw new Error("Voice mode is already active for this agent on another device");
+          const generation = randomUUID();
+          this.voiceSpeakHandlers.set(agentId, {
+            principalId: options.principalId,
+            clientId: options.clientId,
+            attachmentId,
+            generation,
+            handler,
+            revoke,
+          });
+          previous?.revoke();
+          return generation;
         },
-        unregisterVoiceSpeakHandler: (agentId) => {
-          this.voiceSpeakHandlers.delete(agentId);
+        unregisterVoiceSpeakHandler: (agentId, generation) => {
+          if (this.voiceSpeakHandlers.get(agentId)?.generation === generation) {
+            this.voiceSpeakHandlers.delete(agentId);
+          }
         },
-        registerVoiceCallerContext: (agentId, context) => {
-          this.voiceCallerContexts.set(agentId, context);
+        registerVoiceCallerContext: (agentId, generation, context) => {
+          if (this.voiceSpeakHandlers.get(agentId)?.generation === generation) {
+            this.voiceCallerContexts.set(agentId, context);
+          }
         },
-        unregisterVoiceCallerContext: (agentId) => {
-          this.voiceCallerContexts.delete(agentId);
+        unregisterVoiceCallerContext: (agentId, generation) => {
+          if (
+            !this.voiceSpeakHandlers.has(agentId) ||
+            this.voiceSpeakHandlers.get(agentId)?.generation === generation
+          ) {
+            this.voiceCallerContexts.delete(agentId);
+          }
         },
+        hasSpokenInTurn: (agentId, turnId) => this.spokenTurns.get(agentId) === turnId,
+        isCurrent: (agentId, generation) =>
+          this.voiceSpeakHandlers.get(agentId)?.generation === generation,
       },
       dictation:
         this.dictation || this.speech
@@ -2619,6 +2685,7 @@ export class VoiceAssistantWebSocketServer {
         relayProtectedSecurity: true,
         usageSetting: true,
         usageSources: true,
+        usageReportsStreaming: true,
         // COMPAT(daemonToolsConfig): added in v0.18.2, remove gate after 2027-06-01.
         daemonToolsConfig: true,
         providerInstallation: true,
@@ -2679,6 +2746,8 @@ export class VoiceAssistantWebSocketServer {
         // and legacy fallback after 2027-01-17 once the supported daemon floor
         // is >= v0.2.0.
         forgeSearch: true,
+        // COMPAT(forgeSearchChecks): added in v0.10.1-fork, remove after 2027-09-30.
+        forgeSearchChecks: true,
         // COMPAT(daemonStatusRpc): added in v0.1.76, remove gate after 2026-11-18.
         ...(this.advertiseDaemonStatusRpc ? { daemonStatusRpc: true } : {}),
         // COMPAT(daemonConfigReload): added in v0.4.0, remove gate after 2027-02-14.
@@ -2724,6 +2793,10 @@ export class VoiceAssistantWebSocketServer {
         ...(this.tunnelManager ? { tunnelProviders: true } : {}),
         // COMPAT(workspaceScriptTunnels): added in v0.19.0, remove gate after 2027-06-01.
         ...(this.tunnelManager ? { workspaceScriptTunnels: true } : {}),
+        // COMPAT(packageJsonScripts): added in fork v0.10.1, remove gate after 2027-04-01.
+        packageJsonScripts: true,
+        // COMPAT(checkoutBaseRefSet): added in fork v0.10.1, remove after 2027-09-30.
+        checkoutBaseRefSet: true,
         // COMPAT(mcpServer): added in v0.21.4, remove gate after 2027-06-14.
         ...(this.mcpServer ? { mcpServer: true } : {}),
         // COMPAT(mcpServerOAuth): added in v0.21.4, remove gate after 2027-06-14.
@@ -2758,6 +2831,10 @@ export class VoiceAssistantWebSocketServer {
         agentTimelinePromptIndex: true,
         // COMPAT(agentHistorySearch): added in v0.3.0, remove gate after 2027-02-07.
         agentHistorySearch: true,
+        // COMPAT(durableVoiceInputV1): added in TM-04 on 2026-10-08. Keep
+        // the gate while stock peers are supported. This contract adapts source
+        // voiceConcurrentInput to durable message admission and receipt reconciliation.
+        durableVoiceInputV1: true,
         // COMPAT(checkoutRefresh): added in v0.1.86, remove gate after 2026-11-29.
         checkoutRefresh: true,
         // COMPAT(workspaceMultiplicity): added in v0.1.97, drop the gate when floor >= v0.1.97
@@ -2786,6 +2863,8 @@ export class VoiceAssistantWebSocketServer {
         workspaceFileEditing: true,
         // COMPAT(fileByteWrites): added in v0.13.0, remove gate after 2027-04-20.
         fileByteWrites: true,
+        // COMPAT(companionStreamPortV1): added in v0.11.0-beta.3-fork, remove after 2027-04-01.
+        companionStreamPortV1: true,
         // COMPAT(providerUsageList): added in v0.1.98, drop the gate when daemon floor >= v0.1.98.
         providerUsageList: true,
         // COMPAT(agentDetach): added in v0.1.98, remove gate after 2026-12-19 once daemon floor >= v0.1.98.
@@ -2834,6 +2913,10 @@ export class VoiceAssistantWebSocketServer {
         hopliteProvider: this.providerSnapshotManager.supportsConfigRequiredProvider("hoplite"),
         // COMPAT(fxProvider): added after v0.15.3, remove after 2027-05-09 once host floor includes the bundled adapter.
         fxProvider: this.providerSnapshotManager.supportsConfigRequiredProvider("fx"),
+        // COMPAT(providerConfigReplace): added in v0.2.X, remove after 2027-02-02 when old daemons are unsupported.
+        providerConfigReplace: true,
+        // COMPAT(providerConfigRename): added in v0.2.X, remove after 2027-02-02 when old daemons are unsupported.
+        providerConfigRename: true,
         // COMPAT(gooseProvider): added in v0.17.0, remove after 2027-05-20 once host floor includes the bundled adapter.
         gooseProvider: this.providerSnapshotManager.supportsConfigRequiredProvider("goose"),
         // COMPAT(hermesProvider): added in v0.17.4, remove after 2027-05-23 once host floor includes the bundled adapter.
@@ -3090,6 +3173,47 @@ export class VoiceAssistantWebSocketServer {
     this.broadcast(this.createDaemonConfigChangedMessage(config));
   }
 
+  /**
+   * Storage migration is async, so it runs after the config broadcast. Clients get a second
+   * `daemon_config_changed` once records have moved, which is what makes them refetch the agent
+   * list and see the migrated agents under the new provider id.
+   */
+  private enqueueProviderRenameMigration(renames: readonly ProviderRename[]): void {
+    if (renames.length === 0) {
+      return;
+    }
+    // The stored tail stays settled on failure so one bad migration cannot wedge the ones queued
+    // behind it. Per-rename failures are isolated inside migrateRenamedProviders.
+    this.providerRenameMigration = this.providerRenameMigration
+      .then(() => this.migrateRenamedProviders(renames))
+      .catch((error) => {
+        this.logger.error({ err: error }, "Provider rename migration chain failed");
+      });
+  }
+
+  private async migrateRenamedProviders(renames: readonly ProviderRename[]): Promise<void> {
+    if (renames.length === 0) {
+      return;
+    }
+    let migratedAny = false;
+    for (const rename of renames) {
+      try {
+        const migrated = await this.agentStorage.renameProvider(rename.from, rename.to);
+        migratedAny ||= migrated.length > 0;
+      } catch (err) {
+        this.logger.error(
+          { err, fromProviderId: rename.from, toProviderId: rename.to },
+          "Failed to migrate agent records for renamed provider",
+        );
+      }
+    }
+    if (migratedAny) {
+      // Read the store at completion: a change that landed while the migration ran already
+      // broadcast its own config, and republishing the captured one would supersede it.
+      this.broadcastDaemonConfigChanged(this.daemonConfigStore.get());
+    }
+  }
+
   private bindSocketHandlers(ws: WebSocketLike): void {
     ws.on("message", (...args: unknown[]) => {
       if (this.handedOffTunnelSockets.has(ws)) return;
@@ -3137,7 +3261,10 @@ export class VoiceAssistantWebSocketServer {
   }
 
   public resolveVoiceSpeakHandler(callerAgentId: string): VoiceSpeakHandler | null {
-    return this.voiceSpeakHandlers.get(callerAgentId) ?? null;
+    // Record actual tool invocation even while detached, so reconnect cannot read it twice.
+    const turnId = this.agentManager.getAgent(callerAgentId)?.activeForegroundTurnId;
+    if (turnId) this.spokenTurns.set(callerAgentId, turnId);
+    return this.voiceSpeakHandlers.get(callerAgentId)?.handler ?? null;
   }
 
   public resolveVoiceCallerContext(callerAgentId: string): VoiceCallerContext | null {
@@ -3986,6 +4113,27 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
+  /** A stopped script reports its own name and exit code instead of the generic terminal copy. */
+  private terminalAttentionCopy(params: {
+    terminalId: string;
+    workspaceId?: string;
+    terminalName: string;
+    reason: TerminalAttentionReason;
+  }): { title: string; body: string } {
+    const script = params.workspaceId
+      ? this.scriptRuntimeStore
+          ?.listForWorkspace(params.workspaceId)
+          .find((entry) => entry.terminalId === params.terminalId && entry.type === "script")
+      : null;
+    if (script?.lifecycle === "stopped" && params.reason === "finished") {
+      return {
+        title: script.exitCode === 0 ? "Script finished" : "Script failed",
+        body: `${params.terminalName} (exit ${script.exitCode ?? "unknown"})`,
+      };
+    }
+    return { title: terminalAttentionTitle(params.reason), body: params.terminalName };
+  }
+
   public evictAgentNotificationState(agentId: string): void {
     this.notifiedUnreadFinishAt.delete(agentId);
   }
@@ -4056,8 +4204,12 @@ export class VoiceAssistantWebSocketServer {
       nowMs,
     });
 
-    const title = terminalAttentionTitle(params.reason);
-    const body = params.terminalName;
+    const { title, body } = this.terminalAttentionCopy({
+      terminalId: params.terminalId,
+      ...(workspaceId ? { workspaceId } : {}),
+      terminalName: params.terminalName,
+      reason: params.reason,
+    });
 
     if (plan.shouldPush) {
       void this.pushNotificationSender

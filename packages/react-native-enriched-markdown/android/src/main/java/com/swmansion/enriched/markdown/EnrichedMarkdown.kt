@@ -258,6 +258,8 @@ class EnrichedMarkdown internal constructor(
   fun setIsSelectable(value: Boolean) {
     if (selectable == value) return
     selectable = value
+    dirtyFlags += DirtyFlag.RECREATE_SEGMENTS
+    renderPending = true
     segmentViews.filterIsInstance<EnrichedMarkdownInternalText>().forEach {
       it.setIsSelectable(value)
     }
@@ -293,6 +295,8 @@ class EnrichedMarkdown internal constructor(
   }
 
   private fun applySelectionColorsToSegments() {
+    dirtyFlags += DirtyFlag.RECREATE_SEGMENTS
+    renderPending = true
     segmentViews.filterIsInstance<EnrichedMarkdownInternalText>().forEach {
       it.applySelectionColors(selectionColor, selectionHandleColor)
     }

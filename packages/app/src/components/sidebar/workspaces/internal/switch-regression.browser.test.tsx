@@ -966,7 +966,11 @@ describe("shared workspace row parity across grouping modes", () => {
         `[data-testid="sidebar-workspace-row-${SERVER_A}:ws-svc"]`,
       )!;
       const ariaLabel = row.getAttribute("aria-label") ?? "";
-      const expectedServiceText = i18n.t("workspace.status.serviceRunning", { name: "dev" });
+      // FORK: the fork's service summary (1dd375931a) resolves the full
+      // `sidebar.workspace.status.*` key, so the row label carries the translated text.
+      const expectedServiceText = i18n.t("sidebar.workspace.status.serviceRunning", {
+        name: "dev",
+      });
       expect(ariaLabel, `service summary missing in ${groupMode} mode`).toContain(
         expectedServiceText,
       );

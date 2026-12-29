@@ -8,6 +8,7 @@ import type { ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { promises } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { LRUCache } from "lru-cache";
 import stripAnsi from "strip-ansi";
@@ -2981,10 +2982,9 @@ class ClaudeAgentSession implements AgentSession {
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): Promise<{ turnId: string }> {
+    this.assertSessionOpen();
     await this.ensureHistoryReady();
-    if (this.closed) {
-      throw new Error("Claude session is closed");
-    }
+    this.assertSessionOpen();
     if (this.activeForegroundTurnId) {
       throw new Error("A foreground turn is already active");
     }
@@ -4235,12 +4235,23 @@ class ClaudeAgentSession implements AgentSession {
     }
   }
 
+  private assertSessionOpen(): void {
+    if (this.closed) {
+      throw new Error("Claude session is closed");
+    }
+  }
+
+  /**
+   * The only place a Claude CLI process tree is spawned. Contract: throws
+   * `Error("Claude session is closed")` when the session is closed, at entry and after the
+   * `buildOptions()` await — a torn-down session must never get a fresh query, and a throw is
+   * the one failure mode a call site cannot silently drop.
+   */
   private async ensureQuery(launchMode: PermissionMode = this.currentMode): Promise<Query> {
+    this.assertSessionOpen();
     await this.ensureHistoryReady();
     for (;;) {
-      if (this.closed) {
-        throw new Error("Claude session is closed");
-      }
+      this.assertSessionOpen();
       // A launch publishes its query before applying its flag settings. Share the whole
       // launch, so no caller uses that query before its setup finished or after it failed.
       if (this.queryStart) {
@@ -4369,7 +4380,7 @@ class ClaudeAgentSession implements AgentSession {
       built = await this.buildOptions(launchMode, skipExternalMcp);
       pendingPaseoMcpServer = built.mcpPlan.paseoMcpServer;
       // Closure can finish while launch options are being prepared.
-      if (this.closed) throw new Error("Claude session is closed");
+      this.assertSessionOpen();
       this.logger.debug({ options: summarizeClaudeOptionsForLog(built.options) }, "claude query");
       this.input = input;
       this.runtimeSafety.reset();
@@ -4588,7 +4599,7 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   private buildSdkEnv() {
-    return createProviderEnv({
+    const env = createProviderEnv({
       baseEnv: process.env,
       runtimeSettings: this.runtimeSettings,
       overlays: [
@@ -4598,6 +4609,16 @@ class ClaudeAgentSession implements AgentSession {
         { CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1" },
       ],
     });
+    // A macOS LaunchAgent does not receive USER. Claude uses that value as the
+    // Keychain account name; without it, older CLI versions fall back to the
+    // credentials file and can rotate a different copy of the refresh token.
+    if (process.platform === "darwin" && !env.USER) {
+      env.USER = os.userInfo().username;
+    }
+    if (process.platform === "darwin" && !env.LOGNAME) {
+      env.LOGNAME = env.USER ?? os.userInfo().username;
+    }
+    return env;
   }
 
   private async buildOptions(

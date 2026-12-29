@@ -17,7 +17,10 @@ import { useProviderIcon } from "@/components/provider-icons";
 import { useSelectedModelLabels } from "@/components/model-browser";
 import { ComposerToolbarGlyph } from "@/composer/agent-controls/glyph";
 import { resolveModelTriggerLabels } from "@/composer/agent-controls/layout";
-import type { ProviderSelectorProvider } from "@/provider-selection/provider-selection";
+import {
+  resolveProviderIconId,
+  type ProviderSelectorProvider,
+} from "@/provider-selection/provider-selection";
 import { readMeasuredWidth } from "@/hooks/use-container-width";
 import {
   toolbarContentSlot,
@@ -141,7 +144,7 @@ export function CompactModelSheet({
     selectedModel,
     isLoading,
   });
-  const ModelIcon = useProviderIcon(selectedProvider, serverId);
+  const ModelIcon = useProviderIcon(resolveProviderIconId(providers, selectedProvider), serverId);
   const hasSelectedProvider = selectedProvider.trim().length > 0;
 
   const open = useCallback(() => {

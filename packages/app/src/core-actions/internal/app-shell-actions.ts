@@ -3,6 +3,7 @@ import { usePathname, useRouter } from "expo-router";
 import { useActionHandler, useActionRegistry } from "@/actions";
 import { getDisplayPlatform, useKeybindings } from "@/keyboard";
 import { useOpenAddProject } from "@/hooks/use-open-add-project";
+import { goHistory } from "@/navigation/history/replay";
 import { useSettingsCoversWorkspace } from "@/navigation/settings-presentation/covers-workspace";
 import {
   type ActiveWorkspaceSelection,
@@ -72,6 +73,9 @@ export function useAppShellActions({
     },
     openProjectPicker: () => {
       void openProjectPicker();
+    },
+    historyGo: (delta) => {
+      goHistory(delta);
     },
     toggleAgentList,
     cycleTheme,

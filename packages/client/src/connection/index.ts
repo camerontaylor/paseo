@@ -156,7 +156,10 @@ export const DEFAULT_CLIENT_CAPABILITIES = {
   [CLIENT_CAPS.workspaceSetupObservation]: true,
   [CLIENT_CAPS.pluginBinaryPayloads]: true,
   [CLIENT_CAPS.backgroundAgents]: true,
+  [CLIENT_CAPS.durableVoiceInputV1]: true,
   [CLIENT_CAPS.explicitEventSubscriptions]: true,
+  // COMPAT(companionStreamPortV1): added in v0.11.0-beta.3-fork, remove after 2027-04-01.
+  [CLIENT_CAPS.companionStreamPortV1]: true,
   [CLIENT_CAPS.workspaceWaitingStatus]: true,
   // COMPAT(projectlessWorkspaces): opt-in per consumer, since a workspace may then have no project.
   // The app and CLI opt in; other SDK consumers keep receiving project-owned workspaces only.

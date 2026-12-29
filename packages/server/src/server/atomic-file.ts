@@ -11,7 +11,7 @@ export interface AtomicFileHandle {
 
 export interface AtomicFileRuntime {
   platform: NodeJS.Platform;
-  open: (filePath: string, flags: string) => Promise<AtomicFileHandle>;
+  open: (filePath: string, flags: string, mode?: number) => Promise<AtomicFileHandle>;
   rename: (source: string, destination: string) => Promise<void>;
   rm: (filePath: string, options: { force: boolean }) => Promise<void>;
   now: () => number;
@@ -45,10 +45,9 @@ async function writeHandlePayload(
 export async function writeFileAtomic(
   filePath: string,
   data: string | NodeJS.ArrayBufferView,
-  operations: Partial<AtomicFileRuntime> = runtime,
+  options: Partial<AtomicFileRuntime> & { mode?: number } = {},
 ): Promise<void> {
-  const resolved: AtomicFileRuntime =
-    operations === runtime ? runtime : { ...runtime, ...operations };
+  const resolved: AtomicFileRuntime = { ...runtime, ...options };
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tempPath = path.join(
     path.dirname(filePath),
@@ -58,7 +57,9 @@ export async function writeFileAtomic(
   let flushed = false;
   try {
     try {
-      handle = await resolved.open(tempPath, "w");
+      // The mode applies at temp-file creation, so the rename publishes a file
+      // that already carries it; the rename itself never widens permissions.
+      handle = await resolved.open(tempPath, "w", options.mode);
       await writeHandlePayload(handle, data);
       await handle.sync();
       flushed = true;
@@ -124,7 +125,7 @@ async function replaceFile(
 export async function writeJsonFileAtomic(
   filePath: string,
   value: unknown,
-  operations: Partial<AtomicFileRuntime> = runtime,
+  options: Partial<AtomicFileRuntime> & { mode?: number } = {},
 ): Promise<void> {
-  await writeFileAtomic(filePath, JSON.stringify(value, null, 2), operations);
+  await writeFileAtomic(filePath, JSON.stringify(value, null, 2), options);
 }

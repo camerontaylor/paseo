@@ -26,6 +26,9 @@ import kotlin.math.abs
  * See: https://github.com/software-mansion/enriched-markdown/issues/580
  */
 class LinkLongPressMovementMethod : ArrowKeyMovementMethod() {
+  // Table cells use long-press for selection, including recognized file links.
+  var preferTextSelection = false
+
   private val handler = Handler(Looper.getMainLooper())
   private var longPressRunnable: Runnable? = null
 
@@ -73,7 +76,9 @@ class LinkLongPressMovementMethod : ArrowKeyMovementMethod() {
           }
         isLinkTouchActive = pressedLink != null || pressedImage != null || pressedCodeBlock != null
         isTouchWithinTextBounds = charOffsetAt(widget, event) != null || pressedCodeBlock != null
-        if (!widget.isLongClickable) pressedLink?.let { scheduleLongPress(widget, it) }
+        if ((!preferTextSelection || !widget.isTextSelectable) && !widget.isLongClickable) {
+          pressedLink?.let { scheduleLongPress(widget, it) }
+        }
         // Keeps RNGH Pressable and scrolling parents from stealing the press before ACTION_UP.
         disallowsParentIntercept = isLinkTouchActive
         if (isLinkTouchActive) widget.parent?.requestDisallowInterceptTouchEvent(true)
@@ -117,7 +122,9 @@ class LinkLongPressMovementMethod : ArrowKeyMovementMethod() {
         // LinkSpan.onClick itself swallows the click that follows a completed
         // long-press (and resets its internal flag), so it is always invoked
         // for a tap that started and ended on the same link.
-        if (tappedLink != null && findLinkSpan(widget, buffer, event) === tappedLink) {
+        if (tappedLink != null && findLinkSpan(widget, buffer, event) === tappedLink &&
+          !(preferTextSelection && widget.hasSelection())
+        ) {
           tappedLink.onClick(widget)
           return true
         }

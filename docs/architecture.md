@@ -7,6 +7,8 @@ Your code never leaves your machine. Paseo is local-first.
 Daemon-owned outbound connections and routed API scope ownership are described in
 [Connected hosts](connected-hosts.md).
 
+See [companion streams](companion-stream.md) for per-chat Stream ownership.
+
 ## System overview
 
 ```

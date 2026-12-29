@@ -1,6 +1,6 @@
 import type { Logger } from "pino";
 import type { TerminalManager } from "../terminal/terminal-manager.js";
-import type { TerminalSession } from "../terminal/terminal.js";
+import type { ClientMessage, TerminalSession } from "../terminal/terminal.js";
 import {
   getScriptConfigs,
   getWorktreeTerminalSpecs,
@@ -17,6 +17,11 @@ import type { ProjectConfigStore } from "../utils/paseo-config-file.js";
 import { allocateWorkspaceServicePort } from "./workspace-service-port-allocator.js";
 import type { WorkspaceScriptRuntimeStore } from "./workspace-script-runtime-store.js";
 import { closeServiceTunnel, type TunnelManager } from "./tunnels/index.js";
+import {
+  discoverPackageScripts,
+  packageScriptLabel,
+  type PackageScript,
+} from "./workspace-scripts/package-scripts.js";
 import type { ToolCallDetail } from "./agent/agent-sdk-types.js";
 import {
   assertNoServiceEnvNameCollisions,
@@ -487,6 +492,11 @@ async function acquireWorkspaceScriptTerminal(params: {
   let reusableTerminal: TerminalSession | null = null;
   if (!serviceScript && existingRuntimeEntry?.terminalId) {
     reusableTerminal = terminalManager.getTerminal(existingRuntimeEntry.terminalId) ?? null;
+    // A previous-version worker keeps its existing terminals alive while draining. New
+    // managed commands belong to a current worker; never send it an unknown message.
+    if (reusableTerminal?.supportsCommandDispatch === false) {
+      reusableTerminal = null;
+    }
   }
   const terminal =
     reusableTerminal ??
@@ -499,6 +509,61 @@ async function acquireWorkspaceScriptTerminal(params: {
       env,
     }));
   return { terminal, reusableTerminal };
+}
+
+/**
+ * Resolves the script a start request names. A configured paseo.json entry wins;
+ * otherwise a discovered package.json script id is looked up, which is why
+ * package scripts are always addressed as `package.json:<path>:<name>`.
+ */
+async function resolveWorkspaceScript(params: {
+  repoRoot: string;
+  workspaceId: string;
+  scriptName: string;
+  runtimeStore: WorkspaceScriptRuntimeStore;
+  projectConfigStore: Pick<ProjectConfigStore, "read">;
+  logger?: Logger;
+}) {
+  const { repoRoot, workspaceId, scriptName, runtimeStore, projectConfigStore, logger } = params;
+  const configResult = await projectConfigStore.read(repoRoot);
+  if (!configResult.ok) {
+    throw paseoConfigParseError(configResult);
+  }
+  const scriptConfigs = getScriptConfigs(configResult.config);
+  let config = scriptConfigs.get(scriptName);
+  let packageScript: PackageScript | undefined;
+  // COMPAT(packageJsonScripts): added in fork v0.10.1, remove gate after 2027-04-01.
+  if (!config && scriptName.startsWith("package.json:")) {
+    const discovered = await discoverPackageScripts(repoRoot, logger);
+    runtimeStore.setPackageScripts(workspaceId, discovered);
+    packageScript = discovered.get(scriptName);
+    config = packageScript;
+  }
+  if (!config) {
+    throw new Error(`Script '${scriptName}' is not configured in paseo.json`);
+  }
+  // Send the command rather than raw input: `completion` makes the shell report the exit code
+  // through OSC 633, which is what turns a finished script into a stopped runtime, and a package
+  // script has to run in its own package directory with its own executable (`npm.cmd` on Windows).
+  const dispatch: Extract<ClientMessage, { type: "command" }> = {
+    type: "command",
+    command: config.command,
+    completion: !isServiceScript(config),
+  };
+  if (packageScript) {
+    dispatch.command = packageScript.executable;
+    dispatch.args = ["run", packageScript.packageJson.script];
+    dispatch.cwd = packageScript.cwd;
+  }
+  return {
+    configResult,
+    scriptConfigs,
+    config,
+    packageJson: packageScript?.packageJson,
+    terminalName: packageScript ? packageScriptLabel(packageScript) : scriptName,
+    scriptCwd: packageScript?.cwd ?? repoRoot,
+    dispatch,
+  };
 }
 
 export async function spawnWorkspaceScript(
@@ -519,15 +584,15 @@ export async function spawnWorkspaceScript(
     logger,
     onLifecycleChanged,
   } = options;
-  const configResult = await projectConfigStore.read(repoRoot);
-  if (!configResult.ok) {
-    throw paseoConfigParseError(configResult);
-  }
-  const scriptConfigs = getScriptConfigs(configResult.config);
-  const config = scriptConfigs.get(scriptName);
-  if (!config) {
-    throw new Error(`Script '${scriptName}' is not configured in paseo.json`);
-  }
+  const { configResult, scriptConfigs, config, packageJson, terminalName, scriptCwd, dispatch } =
+    await resolveWorkspaceScript({
+      repoRoot,
+      workspaceId,
+      scriptName,
+      runtimeStore,
+      projectConfigStore,
+      logger,
+    });
 
   const serviceScript = isServiceScript(config);
   const scriptType = serviceScript ? "service" : "script";
@@ -564,9 +629,9 @@ export async function spawnWorkspaceScript(
       serviceScript,
       existingRuntimeEntry,
       terminalManager,
-      repoRoot,
+      repoRoot: scriptCwd,
       workspaceId,
-      scriptName,
+      scriptName: terminalName,
       command: config.command,
       env,
     });
@@ -575,6 +640,7 @@ export async function spawnWorkspaceScript(
       workspaceId,
       scriptName,
       type: scriptType,
+      packageJson,
       lifecycle: "running",
       terminalId: terminal.id,
       exitCode: null,
@@ -582,10 +648,17 @@ export async function spawnWorkspaceScript(
     });
     runtimeRegistered = true;
 
-    const stopRuntimeIfCurrent = (input: { exitCode: number | null; closeTunnel: boolean }) => {
+    const isCurrentRuntimeRunning = (): boolean => {
       const current = runtimeStore.get({ workspaceId, scriptName });
-      if (current?.terminalId !== terminal.id || current.lifecycle !== "running") {
-        return;
+      return current?.terminalId === terminal.id && current.lifecycle === "running";
+    };
+
+    const stopRuntimeIfCurrent = (input: {
+      exitCode: number | null;
+      closeTunnel: boolean;
+    }): boolean => {
+      if (!isCurrentRuntimeRunning()) {
+        return false;
       }
 
       disposeLifecycleListeners?.();
@@ -601,6 +674,7 @@ export async function spawnWorkspaceScript(
         lifecycle: "stopped",
         terminalId: terminal.id,
         exitCode: input.exitCode,
+        packageJson,
         port: null,
       });
       onLifecycleChanged?.();
@@ -612,6 +686,7 @@ export async function spawnWorkspaceScript(
         },
         "Stopped worktree script",
       );
+      return true;
     };
 
     const unsubscribeExit = terminal.onExit((info) => {
@@ -622,11 +697,6 @@ export async function spawnWorkspaceScript(
     });
 
     let unsubscribeCommandFinished: (() => void) | null = null;
-    if (!serviceScript) {
-      unsubscribeCommandFinished = terminal.onCommandFinished((info) => {
-        stopRuntimeIfCurrent({ exitCode: info.exitCode, closeTunnel: false });
-      });
-    }
     disposeLifecycleListeners = () => {
       unsubscribeExit();
       unsubscribeCommandFinished?.();
@@ -635,7 +705,21 @@ export async function spawnWorkspaceScript(
     if (!reusableTerminal) {
       await waitForTerminalBootstrapReadiness(terminal);
     }
-    terminal.send({ type: "input", data: `${config.command}\r` });
+    if (!isCurrentRuntimeRunning()) {
+      // Exit handling already recorded the stopped state; rollback must not erase it.
+      runtimeRegistered = false;
+      throw new Error(`Terminal stopped before script '${scriptName}' could start`);
+    }
+    if (!serviceScript) {
+      unsubscribeCommandFinished = terminal.onCommandFinished((info) => {
+        const completed = stopRuntimeIfCurrent({ exitCode: info.exitCode, closeTunnel: false });
+        if (completed) {
+          terminal.setActivity("idle");
+        }
+      });
+      terminal.setActivity("working");
+    }
+    terminal.send(dispatch);
 
     logger?.info(
       {

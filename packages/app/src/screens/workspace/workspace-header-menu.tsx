@@ -1,5 +1,5 @@
 import type { WorkspaceCompactHeaderActions } from "./adaptive-workspace-chrome";
-import React, { useCallback, useMemo, type ReactElement } from "react";
+import React, { useCallback, useMemo, useState, type ReactElement } from "react";
 import { View } from "react-native";
 import { useRouter, type Href } from "expo-router";
 import { useTranslation } from "react-i18next";
@@ -304,11 +304,14 @@ export function WorkspaceHeaderMenuMobile({
   const handleEditProfiles = useCallback(() => {
     router.push(buildSettingsHostSectionRoute(serverId, "terminals") as Href);
   }, [serverId, router]);
+  const [menuOpen, setMenuOpen] = useState(false);
   const { canArchive, archive } = useWorkspaceArchiveAction(workspace);
   const handleArchiveWorkspace = useCallback(() => {
     archive();
   }, [archive]);
-  const scriptsMenu = useWorkspaceScriptsMenuPages(scripts);
+  // Discovery belongs to the open menu: the scripts page asks for package scripts only once the
+  // user opens it, so a compact workspace does not poll for scripts it never shows.
+  const scriptsMenu = useWorkspaceScriptsMenuPages({ ...scripts, menuOpen });
   const pluginMenu = usePluginWorkspaceMenu(serverId, workspaceId);
   const archivedAgents = useArchivedAgentsMenu(workspace);
   const reopenShortcutKeys = useShortcutKeys("paseo/workspace.tab.reopen-closed");
@@ -336,7 +339,7 @@ export function WorkspaceHeaderMenuMobile({
   );
 
   return (
-    <DropdownMenu compactMode="sheet">
+    <DropdownMenu compactMode="sheet" onOpenChange={setMenuOpen}>
       <DropdownMenuTrigger
         testID="workspace-header-menu-trigger"
         style={triggerStyle}

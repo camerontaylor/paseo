@@ -43,6 +43,8 @@ const NOOP_FALSE = () => false;
 const NOOP_NULL = () => null;
 const NOOP_EMPTY_STRING = () => "";
 const NOOP_SCRIPTS: UseWorkspaceScriptsMenuPagesInput = {
+  serverId: SERVER_ID,
+  workspaceId: WORKSPACE_ID,
   actions: {
     start: NOOP,
     stop: NOOP,

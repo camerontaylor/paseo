@@ -481,6 +481,13 @@ export function TerminalPane({
   );
 
   useEffect(() => {
+    if (!isTerminalPresented) {
+      return;
+    }
+    emulatorRef.current?.restoreSurface();
+  }, [isTerminalPresented]);
+
+  useEffect(() => {
     if (isMobile || !isPaneFocused || !isTerminalPresented || !terminalId) {
       lastAutoFocusKeyRef.current = null;
       if (!isTerminalPresented || !isPaneFocused) setFocusRequestToken(0);

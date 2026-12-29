@@ -94,7 +94,10 @@ export class PluginCompiler {
       execArgv: workerExecArgv,
       serialization: "advanced",
       stdio: ["ignore", "inherit", "inherit", "ipc"],
-      windowsHide: true,
+      // FORK: spread, not a literal property. `windowsHide` moved onto ForkOptions in
+      // @types/node 22, which the server pins, but the fork's packages/app plugin test
+      // compiles this file inside the app program, where @types/node 20 is resolved.
+      ...({ windowsHide: true } as { windowsHide?: boolean }),
     });
     const exited = new Promise<void>((resolve) => {
       child.once("exit", () => resolve());

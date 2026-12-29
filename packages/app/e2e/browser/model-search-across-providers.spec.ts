@@ -206,7 +206,9 @@ test.describe("Cross-provider model search", () => {
         id: "agent_profile_e2e_arrows",
         name: "Arrow Profile",
         provider: STUDIO.id,
-        modelId: "studio-fast",
+        // The profile schema names this field `model`; `modelId` is ignored and
+        // would make the row a modeless profile, which leaves the model alone.
+        model: "studio-fast",
       },
     ]);
     const workspace = await seedWorkspace({ repoPrefix: "model-picker-arrows-" });
@@ -279,11 +281,14 @@ test.describe("Cross-provider model search", () => {
         await expect(studioFast).toBeVisible();
         await expect(mockFast).toBeVisible();
 
-        // Advance to the second match and confirm with Enter.
-        const initialMockActive = (await mockFast.getAttribute("data-active")) === "true";
-        await page.keyboard.press("ArrowDown");
-        const targetRow = initialMockActive ? studioFast : mockFast;
-        await expect(targetRow).toHaveAttribute("data-active", "true");
+        // The profile names studio-fast, so its model label matches the query and
+        // the results lead with a profile row. Step down to the first model match,
+        // then confirm with Enter.
+        const activeModelRow = viewport.locator('[data-testid^="model-row-"][data-active="true"]');
+        for (let step = 0; step < 4 && (await activeModelRow.count()) === 0; step += 1) {
+          await page.keyboard.press("ArrowDown");
+        }
+        await expect(activeModelRow).toHaveCount(1);
         await page.keyboard.press("Enter");
         await expect(viewport).toHaveCount(0);
         await expect(trigger).toContainText("Ten second stream");

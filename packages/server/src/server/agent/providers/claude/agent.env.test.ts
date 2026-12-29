@@ -1,14 +1,20 @@
 import { once } from "node:events";
+import os from "node:os";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Query } from "@anthropic-ai/claude-agent-sdk";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { createTempDirSync, removeTempDirSync } from "../../../../test-utils/temp-dir.js";
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import type { AgentLaunchContext } from "../../agent-sdk-types.js";
 import { ClaudeAgentClient } from "./agent.js";
 import { claudeQuery, type ClaudeQueryInput } from "./query.js";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
 
 function createQueryMock(events: unknown[]): Query {
   let index = 0;
@@ -137,7 +143,10 @@ process.stdout.write("2.1.999 (Claude Code)");`,
     }
   });
 
-  test("forwards launch-context env through Claude process env", async () => {
+  test("forwards launch-context env and supplies the macOS Keychain account", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    vi.stubEnv("USER", undefined);
+    vi.stubEnv("LOGNAME", undefined);
     let capturedEnv: Record<string, string | undefined> | undefined;
     let capturedPerTaskStopAffordance: boolean | undefined;
     const launchContext: AgentLaunchContext = {
@@ -205,6 +214,8 @@ process.stdout.write("2.1.999 (Claude Code)");`,
       expect(capturedEnv?.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS).toBe("1");
       // Without it, Stop and replace kill every background subagent along with the turn.
       expect(capturedPerTaskStopAffordance).toBe(true);
+      expect(capturedEnv?.USER).toBe(os.userInfo().username);
+      expect(capturedEnv?.LOGNAME).toBe(os.userInfo().username);
     } finally {
       await session.close();
       expect(session.usageSession?.()).toBeNull();
@@ -300,6 +311,12 @@ process.stdout.write("2.1.999 (Claude Code)");`,
       logger: createTestLogger(),
       queryFactory,
       resolveBinary: async () => "/test/claude/bin",
+      runtimeSettings: {
+        env: {
+          USER: "configured-user",
+          LOGNAME: "configured-logname",
+        },
+      },
     });
     const session = await client.resumeSession(
       {
@@ -326,6 +343,8 @@ process.stdout.write("2.1.999 (Claude Code)");`,
       expect(result.sessionId).toBe("persisted-session");
       expect(capturedEnv?.PASEO_AGENT_ID).toBe(launchContext.env?.PASEO_AGENT_ID);
       expect(capturedEnv?.PASEO_TEST_FLAG).toBe(launchContext.env?.PASEO_TEST_FLAG);
+      expect(capturedEnv?.USER).toBe("configured-user");
+      expect(capturedEnv?.LOGNAME).toBe("configured-logname");
     } finally {
       await session.close();
       expect(session.usageSession?.()).toBeNull();

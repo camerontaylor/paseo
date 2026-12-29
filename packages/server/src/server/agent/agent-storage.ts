@@ -5,7 +5,9 @@ import type { Logger } from "pino";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 
 import { writeJsonFileAtomic } from "../atomic-file.js";
+import { CompanionEntrySchema } from "@getpaseo/protocol/companion-stream";
 import {
+  AgentArtifactSchema,
   AgentFeatureSchema,
   AgentMetricSchema,
   AgentOptionControlSchema,
@@ -99,6 +101,8 @@ const RAW_STORED_AGENT_SCHEMA = z.object({
   /** Queued message IDs cleared by an archive whose durable store removal is not yet confirmed. */
   archivedQueueIds: z.array(z.string().min(1)).optional(),
   owner: AgentOwnerSchema.optional(),
+  artifacts: z.array(AgentArtifactSchema).optional(),
+  companionEntries: z.array(CompanionEntrySchema).optional(),
 });
 
 export type SerializableAgentConfig = Pick<
@@ -633,6 +637,38 @@ export class AgentStorage {
     await this.upsert({ ...record, title });
   }
 
+  /**
+   * Rewrites every stored record that points at `fromProviderId` so it points at
+   * `toProviderId`. Used when a provider account is renamed: without it the records keep
+   * referencing an id that no longer exists and the agents drop out of listings.
+   * Returns the ids of the migrated agents.
+   */
+  async renameProvider(fromProviderId: string, toProviderId: string): Promise<string[]> {
+    await this.load();
+    const candidates = Array.from(this.cache.values())
+      .filter((record) => recordReferencesProvider(record, fromProviderId))
+      .map((record) => record.id);
+
+    const migrated: string[] = [];
+    for (const agentId of candidates) {
+      await this.waitForPendingWrite(agentId);
+      const record = this.cache.get(agentId);
+      if (!record || !recordReferencesProvider(record, fromProviderId)) {
+        continue;
+      }
+      await this.upsert(withRenamedProvider(record, fromProviderId, toProviderId));
+      migrated.push(agentId);
+    }
+
+    if (migrated.length > 0) {
+      this.logger.info(
+        { fromProviderId, toProviderId, agentCount: migrated.length },
+        "Migrated agent records to renamed provider",
+      );
+    }
+    return migrated;
+  }
+
   async flush(): Promise<void> {
     await this.load().catch(() => undefined);
     const writes = Array.from(this.pendingWrites.values());
@@ -786,6 +822,32 @@ export class AgentStorage {
   private waitForPendingWrite(agentId: string): Promise<void> {
     return (this.pendingWrites.get(agentId) ?? Promise.resolve()).catch(() => undefined);
   }
+}
+
+function recordReferencesProvider(record: StoredAgentRecord, providerId: string): boolean {
+  return (
+    record.provider === providerId ||
+    record.runtimeInfo?.provider === providerId ||
+    record.persistence?.provider === providerId
+  );
+}
+
+// The provider id is stored in three places on a record; a rename has to move all of them.
+function withRenamedProvider(
+  record: StoredAgentRecord,
+  fromProviderId: string,
+  toProviderId: string,
+): StoredAgentRecord {
+  return {
+    ...record,
+    ...(record.provider === fromProviderId ? { provider: toProviderId } : {}),
+    ...(record.runtimeInfo?.provider === fromProviderId
+      ? { runtimeInfo: { ...record.runtimeInfo, provider: toProviderId } }
+      : {}),
+    ...(record.persistence?.provider === fromProviderId
+      ? { persistence: { ...record.persistence, provider: toProviderId } }
+      : {}),
+  };
 }
 
 function projectDirNameFromCwd(cwd: string): string {

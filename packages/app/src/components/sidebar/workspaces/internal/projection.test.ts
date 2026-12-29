@@ -579,6 +579,7 @@ describe("buildSidebarProjection (unified Phase 2 data model)", () => {
         viewKey: "project",
         uri: null,
         status: null,
+        statusEnteredAt: null,
       });
 
       const collapsed = buildSidebarProjection(
@@ -598,6 +599,40 @@ describe("buildSidebarProjection (unified Phase 2 data model)", () => {
         viewKey: "project",
         uri: null,
         status: "running",
+        // The pulse only runs for attention and needs_input, so a running aggregate carries no time.
+        statusEnteredAt: null,
+      });
+    });
+
+    it("carries the most recent arrival among the workspaces that set the aggregate status", () => {
+      const older = makeWorkspace("older", "attention", [], "project", {
+        statusEnteredAt: new Date("2026-03-01T00:00:00Z"),
+      });
+      const newer = makeWorkspace("newer", "attention", [], "project", {
+        statusEnteredAt: new Date("2026-03-02T00:00:00Z"),
+      });
+      // A later arrival in a losing bucket must not become the pulse's start time.
+      const loser = makeWorkspace("loser", "done", [], "project", {
+        statusEnteredAt: new Date("2026-03-03T00:00:00Z"),
+      });
+      const collapsed = buildSidebarProjection(
+        baseInput({
+          projects: [makeProject([older.placement, newer.placement, loser.placement])],
+          pinnedKeys: { pinnedWorkspaceKeys: [], pinnedAtByKey: {} },
+          workspaceEntriesByKey: new Map([
+            [older.entry.workspaceKey, older.entry],
+            [newer.entry.workspaceKey, newer.entry],
+            [loser.entry.workspaceKey, loser.entry],
+          ]),
+          collapsedProjectKeys: new Set(["project"]),
+        }),
+      );
+      expect(findSection(collapsed.sections, "project:project")?.header?.mark).toEqual({
+        kind: "icon",
+        viewKey: "project",
+        uri: null,
+        status: "attention",
+        statusEnteredAt: new Date("2026-03-02T00:00:00Z").getTime(),
       });
     });
   });

@@ -1,4 +1,5 @@
-const versionPattern = /^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$/;
+const versionPattern =
+  /^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?(?:[-.](?:fork|mine)\.(?:[1-9]\d*|\d{6}-\d{4}(?:\.g[0-9a-f]{12})?))?$/;
 // Matches NIGHTLY_VERSION_SOURCE in scripts/release-version-utils.mjs.
 const nightlyVersionPattern = /^(\d+)\.(\d+)\.(\d+)-nightly\.(\d{8})\.([1-9]\d*)$/;
 const stableIosBuildSlot = 999;

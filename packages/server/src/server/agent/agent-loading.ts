@@ -24,7 +24,12 @@ export type AgentLoaderManager = Pick<
   AgentManager,
   "createAgentFromRecord" | "getAgent" | "getRegisteredProviderIds" | "resumeAgentFromPersistence"
 > &
-  Partial<Pick<AgentManager, "waitForAgentClose" | "reconcilePendingProviderSwitch">>;
+  Partial<
+    Pick<
+      AgentManager,
+      "waitForAgentClose" | "restoresSessionConfig" | "reconcilePendingProviderSwitch"
+    >
+  >;
 
 export interface EnsureAgentLoadedDeps {
   agentManager: AgentLoaderManager;
@@ -136,9 +141,16 @@ export async function ensureAgentLoaded(
 
     let snapshot: ManagedAgent;
     if (handle) {
+      const overrides = buildConfigOverrides(record);
+      // A native session that restores its own selection keeps it: the stored model and
+      // thinking option are a snapshot, not an instruction to change that session.
+      if (deps.agentManager.restoresSessionConfig?.(record.provider)) {
+        delete overrides.model;
+        delete overrides.thinkingOptionId;
+      }
       snapshot = await deps.agentManager.resumeAgentFromPersistence(
         handle,
-        buildConfigOverrides(record),
+        overrides,
         agentId,
         {
           ...extractTimestamps(record),

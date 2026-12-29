@@ -3,6 +3,7 @@ import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
 } from "../../agent-timeline-store-types.js";
+import { largestFittingProjectedLimit } from "../../timeline-page-bounds.js";
 import type {
   ProjectedTimelinePageOptions,
   ProjectedTimelinePageSelection,
@@ -49,13 +50,39 @@ export function fetchTimelinePage(input: {
     cursor !== undefined &&
     ((hasRows && cursor.seq < history.minSeq - 1) || cursor.seq > window.maxSeq);
   const reset = staleCursor || gap;
-  const page = input.selectPage({
-    bounds: window,
-    direction: reset ? "tail" : direction,
-    cursorSeq: cursor?.seq,
-    limit: options.limit ?? DEFAULT_TIMELINE_FETCH_LIMIT,
-    wholeTurns: options.wholeTurns,
-  });
+  const pages = new Map<number, ProjectedTimelinePageSelection>();
+  const selectPage = (limit: number): ProjectedTimelinePageSelection => {
+    const cached = pages.get(limit);
+    if (cached) return cached;
+    const page = input.selectPage({
+      bounds: window,
+      direction: reset ? "tail" : direction,
+      cursorSeq: cursor?.seq,
+      limit,
+      wholeTurns: options.wholeTurns,
+    });
+    pages.set(limit, page);
+    return page;
+  };
+  const pageLimit = options.limit ?? DEFAULT_TIMELINE_FETCH_LIMIT;
+  let page = selectPage(pageLimit);
+  // The item limit alone lets one page carry hundreds of megabytes of oversized rows, which no
+  // relay client accepts. Shrink the page until it fits the caller's byte budget.
+  if (options.byteBudget !== undefined && page.entries.length > 1) {
+    const measured = new Map<number, number>();
+    const limit = largestFittingProjectedLimit({
+      maxLimit: pageLimit === 0 ? page.entries.length : pageLimit,
+      budgetBytes: options.byteBudget,
+      measurePageBytes: (candidate) => {
+        const cached = measured.get(candidate);
+        if (cached !== undefined) return cached;
+        const bytes = Buffer.byteLength(JSON.stringify(selectPage(candidate).entries));
+        measured.set(candidate, bytes);
+        return bytes;
+      },
+    });
+    page = selectPage(limit);
+  }
   return {
     epoch: history.epoch,
     direction,

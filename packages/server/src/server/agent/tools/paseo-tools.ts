@@ -27,7 +27,12 @@ import type { TargetUsageReport } from "../../plugins/usage-sources/index.js";
 import { applyRecordPatch } from "../../record-patch.js";
 import type { Logger } from "pino";
 
-import type { AgentMode, AgentProvider, AgentSessionConfig } from "../agent-sdk-types.js";
+import type {
+  AgentMode,
+  AgentProvider,
+  AgentProviderNotice,
+  AgentSessionConfig,
+} from "../agent-sdk-types.js";
 import type { AgentManager, ManagedAgent } from "../agent-manager.js";
 import {
   AgentActiveTurnBehaviorSchema,
@@ -253,6 +258,8 @@ interface ProviderSummary {
   label: string;
   description: string;
   enabled: boolean;
+  source?: "builtin" | "custom";
+  baseProviderId?: string;
   modes: AgentMode[];
   status: string;
   error?: string;
@@ -427,6 +434,8 @@ function toProviderSummary(entry: {
   label?: string;
   description?: string;
   enabled: boolean;
+  source?: "builtin" | "custom";
+  baseProviderId?: string;
   modes?: AgentMode[];
   status: string;
   error?: string;
@@ -436,6 +445,8 @@ function toProviderSummary(entry: {
     label: entry.label ?? entry.provider,
     description: entry.description ?? "",
     enabled: entry.enabled,
+    ...(entry.source ? { source: entry.source } : {}),
+    ...(entry.baseProviderId ? { baseProviderId: entry.baseProviderId } : {}),
     modes: entry.modes ?? [],
     status: entry.status === "ready" ? "available" : entry.status,
     ...(entry.error ? { error: entry.error } : {}),
@@ -811,6 +822,37 @@ function createToolCatalog(
       agentStorage,
       logger: childLogger,
     });
+  }
+  /**
+   * Applies the runtime settings of an update_agent call and collects the provider's notices.
+   * Extracted from the tool handler: with the fork's notices and upstream's resume gate it runs
+   * past the complexity limit inline.
+   */
+  async function applyAgentRuntimeSettings(
+    agentId: string,
+    settings: {
+      modeId?: string;
+      model?: string;
+      thinkingOptionId?: string;
+      features?: Record<string, unknown>;
+    },
+  ): Promise<AgentProviderNotice[]> {
+    const notices: AgentProviderNotice[] = [];
+    if (settings.modeId !== undefined) {
+      const notice = await agentManager.setAgentMode(agentId, settings.modeId);
+      if (notice) notices.push(notice);
+    }
+    if (settings.model !== undefined) {
+      await agentManager.setAgentModel(agentId, settings.model);
+    }
+    if (settings.thinkingOptionId !== undefined) {
+      const notice = await agentManager.setAgentThinkingOption(agentId, settings.thinkingOptionId);
+      if (notice) notices.push(notice);
+    }
+    if (settings.features) {
+      await agentManager.setAgentOptions(agentId, settings.features);
+    }
+    return notices;
   }
   async function resolveToolAgentId(requestedId: string): Promise<string> {
     const trimmed = requestedId.trim();
@@ -1592,7 +1634,12 @@ function createToolCatalog(
   type TopLevelCreateAgentArgs = z.infer<typeof canonicalTopLevelCreateAgentArgsSchema>;
   type LegacyTopLevelCreateAgentArgs = z.infer<typeof legacyTopLevelCreateAgentArgsSchema>;
 
-  if (options.voiceOnly || options.enableVoiceTools || callerContext?.enableVoiceTools) {
+  if (
+    options.voiceOnly ||
+    scope === "agent" ||
+    options.enableVoiceTools ||
+    callerContext?.enableVoiceTools
+  ) {
     registerTool(
       "speak",
       {
@@ -1616,17 +1663,21 @@ function createToolCatalog(
         }
         const handler = resolveSpeakHandler?.(callerAgentId) ?? null;
         if (!handler) {
-          throw new PaseoToolInputError(
-            `No speak handler registered for your session '${callerAgentId}'`,
-          );
+          // Voice can detach while the agent works; the tool call settles
+          // instead of failing so the turn keeps its visible reply in chat.
+          return {
+            content: [{ type: "text", text: "Voice is not attached. Continue in the chat." }],
+            structuredContent: ensureValidJson({ ok: false }),
+          };
         }
         // The call blocks until the audio finishes. MCP clients give up on a silent call
         // after their tool timeout (60 s for Claude Code and Pi), so report progress meanwhile.
         const progressTimer = context.notifyProgress
           ? setInterval(context.notifyProgress, SPEAK_PROGRESS_INTERVAL_MS)
           : undefined;
+        let outcome: Awaited<ReturnType<typeof handler>>;
         try {
-          await handler({
+          outcome = await handler({
             text: args.text,
             callerAgentId,
             signal: context?.signal,
@@ -1635,8 +1686,10 @@ function createToolCatalog(
           clearInterval(progressTimer);
         }
         return {
-          content: [],
-          structuredContent: ensureValidJson({ ok: true }),
+          content: outcome
+            ? [{ type: "text", text: `Audio ${outcome.reason}. Continue in the chat.` }]
+            : [],
+          structuredContent: ensureValidJson({ ok: !outcome }),
         };
       },
     );
@@ -3110,6 +3163,11 @@ function createToolCatalog(
       },
       outputSchema: {
         success: z.boolean(),
+        notices: z
+          .array(
+            z.object({ type: z.enum(["info", "warning", "error"]), message: z.string() }).strict(),
+          )
+          .optional(),
       },
     },
     async ({ agentId: requestedAgentId, name, labels, settings }) => {
@@ -3128,24 +3186,16 @@ function createToolCatalog(
       if (hasRuntimeSettings) {
         await loadAgentForSettings(agentId);
       }
-      if (settings?.modeId !== undefined) {
-        await agentManager.setAgentMode(agentId, settings.modeId);
-      }
-      if (settings?.model !== undefined) {
-        await agentManager.setAgentModel(agentId, settings.model);
-      }
-      if (settings?.thinkingOptionId !== undefined) {
-        await agentManager.setAgentThinkingOption(agentId, settings.thinkingOptionId);
-      }
-      if (settings?.features) {
-        await agentManager.setAgentOptions(agentId, settings.features);
-      }
+      const notices = settings ? await applyAgentRuntimeSettings(agentId, settings) : [];
 
       await updateAgentCommand({ agentManager }, { agentId, name, labels });
 
       return {
-        content: [],
-        structuredContent: ensureValidJson({ success: true }),
+        content: notices.map((notice) => ({ type: "text" as const, text: notice.message })),
+        structuredContent: ensureValidJson({
+          success: true,
+          ...(notices.length > 0 ? { notices } : {}),
+        }),
       };
     },
   );
@@ -3778,9 +3828,9 @@ function createToolCatalog(
         throw new Error("Schedule service is not configured");
       }
 
-      const schedules = (await scheduleService.list())
-        .filter((schedule) => schedule.target.type === "new-agent")
-        .map((schedule) => toScheduleSummary(schedule));
+      const schedules = (await scheduleService.list()).map((schedule) =>
+        toScheduleSummary(schedule),
+      );
       return {
         content: [],
         structuredContent: ensureValidJson({ schedules }),
@@ -4018,7 +4068,8 @@ function createToolCatalog(
     "list_providers",
     {
       title: "List providers",
-      description: "List configured agent providers, availability, and their modes.",
+      description:
+        "List configured agent providers and accounts, including availability, modes, and each account's base provider.",
       inputSchema: {},
       outputSchema: {
         providers: z.array(ProviderSummarySchema),
@@ -4129,6 +4180,8 @@ function createToolCatalog(
         label: z.string().nullable().optional(),
         description: z.string().nullable().optional(),
         enabled: z.boolean(),
+        source: z.enum(["builtin", "custom"]).optional(),
+        baseProviderId: z.string().optional(),
         status: z.string(),
         modes: z.array(ProviderModeSchema).nullish(),
         selectedModel: z.string().nullable(),
@@ -4170,6 +4223,8 @@ function createToolCatalog(
           label: summary.label,
           description: summary.description,
           enabled: summary.enabled,
+          ...(summary.source ? { source: summary.source } : {}),
+          ...(summary.baseProviderId ? { baseProviderId: summary.baseProviderId } : {}),
           status: summary.status,
           modes: summary.modes,
           selectedModel: selectedModel ?? null,

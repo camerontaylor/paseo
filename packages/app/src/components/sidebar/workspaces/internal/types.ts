@@ -52,7 +52,14 @@ export type CreateTarget =
     };
 
 export type Mark =
-  | { kind: "icon"; viewKey: string; uri: string | null; status: SidebarStateBucket | null }
+  | {
+      kind: "icon";
+      viewKey: string;
+      uri: string | null;
+      status: SidebarStateBucket | null;
+      /** When the aggregate status was entered, for the status pulse. Null when not collapsed. */
+      statusEnteredAt: number | null;
+    }
   | { kind: "bucket"; bucket: StatusBucket }
   | { kind: "folder" };
 

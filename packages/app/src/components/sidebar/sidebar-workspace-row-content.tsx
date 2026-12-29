@@ -12,9 +12,11 @@ import CircleAlert from "lucide-react-native/icons/circle-alert";
 import Folder from "lucide-react-native/icons/folder";
 import FolderGit2 from "lucide-react-native/icons/folder-git-2";
 import Monitor from "lucide-react-native/icons/monitor";
+import Animated from "react-native-reanimated";
 import { archivedMarkStyles, archivedRowRecedes } from "@/components/archived-mark";
 import { bySizing } from "@/components/ui/control-geometry";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
+import { useStatusPulse } from "@/hooks/use-status-pulse";
 import { ProjectStatusIndicator } from "@/components/sidebar/project-leading-visual";
 
 import type { SidebarSurfaceBackdrop } from "@/styles/surface-backdrop";
@@ -152,6 +154,7 @@ export type SidebarWorkspaceRowSubject = Pick<
   | "name"
   | "currentBranch"
   | "statusBucket"
+  | "statusEnteredAt"
   | "workspaceKind"
   | "labels"
   | "waitingOn"
@@ -194,6 +197,7 @@ function WorkspaceRowLeadingVisual({
         displayName={leadingProjectName}
         projectViewKey={workspace.projectViewKey}
         statusBucket={workspace.statusBucket}
+        statusEnteredAt={workspace.statusEnteredAt?.getTime()}
         backdrop={backdrop}
         loading={isLoading}
         archived={isArchived}
@@ -205,6 +209,7 @@ function WorkspaceRowLeadingVisual({
     <WorkspaceStatusIndicator
       bucket={workspace.statusBucket}
       workspaceKind={workspace.workspaceKind}
+      statusEnteredAt={workspace.statusEnteredAt?.getTime()}
       loading={isLoading}
       reserveIdleSpace={reserveIdleStatusIndicatorSpace}
     />
@@ -422,16 +427,19 @@ function WorkspaceSelectionCheckbox({
 
 function WorkspaceStatusIndicator({
   bucket,
+  statusEnteredAt,
   workspaceKind,
   loading = false,
   reserveIdleSpace = true,
 }: {
   bucket: SidebarWorkspaceEntry["statusBucket"];
+  statusEnteredAt?: number;
   workspaceKind: SidebarWorkspaceEntry["workspaceKind"];
   loading?: boolean;
   reserveIdleSpace?: boolean;
 }) {
-  // Busy is the only status that moves, and it is the ring rather than a dot for the same
+  const pulseStyle = useStatusPulse(loading ? "running" : bucket, statusEnteredAt);
+  // Busy uses the ring rather than a dot for the same
   // reason it is a dot elsewhere: every status in the sidebar sits in this one slot, so busy
   // has to fill it without displacing anything. A row starting up and a row working are both
   // busy, so they share the ring and differ only in testID.
@@ -461,17 +469,23 @@ function WorkspaceStatusIndicator({
 
   if (bucket === "needs_input") {
     return (
-      <View style={styles.workspaceStatusDot} testID="workspace-status-indicator-needs_input">
+      <Animated.View
+        style={[styles.workspaceStatusDot, pulseStyle]}
+        testID="workspace-status-indicator-needs_input"
+      >
         <ThemedCircleAlert size={STATUS_INDICATOR_ALERT_SIZE} uniProps={needsInputColorMapping} />
-      </View>
+      </Animated.View>
     );
   }
 
   if (bucket === "attention") {
     return (
-      <View style={styles.workspaceStatusDot} testID="workspace-status-indicator-attention">
+      <Animated.View
+        style={[styles.workspaceStatusDot, pulseStyle]}
+        testID="workspace-status-indicator-attention"
+      >
         <View style={styles.standaloneStatusDot} />
-      </View>
+      </Animated.View>
     );
   }
 

@@ -668,6 +668,8 @@ function createDefaultDeps(
     // The app filters archivedAt in provider-store selectors and hydrates archived tabs from timeline.get.
     [CLIENT_CAPS.providerSubagentArchive]: true,
     ...(browserHostRegistration ? { [CLIENT_CAPS.browserHost]: browserHostRegistration } : {}),
+    // COMPAT(companionStreamPortV1): added in v0.11.0-beta.3-fork, remove after 2027-04-01.
+    [CLIENT_CAPS.companionStreamPortV1]: true,
   };
 
   const getConnectedOrigin = (serverId: string): DaemonClient => {

@@ -2,6 +2,7 @@ import { i18n } from "@/i18n/i18next";
 import React, { act } from "react";
 import type { Root } from "react-dom/client";
 import { createRegistriesRoot } from "@/core-actions/testing";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { View } from "react-native";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
@@ -91,12 +92,17 @@ const ACTIONS: WorkspaceScriptActions = {
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
+// The button discovers package.json scripts through React Query, even while the
+// query is disabled because the seeded host advertises no packageJsonScripts.
+let queryClient: QueryClient | null = null;
 
 afterEach(() => {
   act(() => root?.unmount());
   container?.remove();
+  queryClient?.clear();
   root = null;
   container = null;
+  queryClient = null;
 });
 
 function wait(ms: number): Promise<void> {
@@ -107,11 +113,20 @@ async function openScriptsMenu(script: WorkspaceScriptPayload): Promise<void> {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRegistriesRoot(container);
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = queryClient;
   act(() =>
     root?.render(
-      <View style={AT_HEADER_RIGHT}>
-        <WorkspaceScriptsButton actions={ACTIONS} scripts={[script]} />
-      </View>,
+      <QueryClientProvider client={client}>
+        <View style={AT_HEADER_RIGHT}>
+          <WorkspaceScriptsButton
+            serverId="test-server"
+            workspaceId="workspace-1"
+            actions={ACTIONS}
+            scripts={[script]}
+          />
+        </View>
+      </QueryClientProvider>,
     ),
   );
   act(() => element("workspace-scripts-button").click());

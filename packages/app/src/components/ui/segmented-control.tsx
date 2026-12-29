@@ -41,6 +41,7 @@ interface SegmentedControlProps<T extends string> {
   size?: ControlSize;
   variant?: SegmentedControlVariant;
   hideLabels?: boolean;
+  textWrap?: boolean;
   /** Share the container's width equally between the segments, for a control that heads a surface. */
   fill?: boolean;
   /**
@@ -50,6 +51,7 @@ interface SegmentedControlProps<T extends string> {
   touchLine?: boolean;
   onOptionLayout?: (value: T, event: LayoutChangeEvent) => void;
   style?: StyleProp<ViewStyle>;
+  segmentStyle?: StyleProp<ViewStyle>;
   testID?: string;
 }
 
@@ -75,10 +77,12 @@ export function SegmentedControl<T extends string>({
   size: sizeProp,
   variant = "track",
   hideLabels = false,
+  textWrap = false,
   fill = false,
   touchLine = false,
   onOptionLayout,
   style,
+  segmentStyle,
   testID,
 }: SegmentedControlProps<T>) {
   const containedSize = useContainedControlSize();
@@ -103,7 +107,10 @@ export function SegmentedControl<T extends string>({
   }[size];
   const containerVariantStyle = variant === "pills" ? styles.containerPills : styles.containerTrack;
   const containerSizeStyle = sizeStyles.container;
-  const segmentSizeStyle = sizeStyles.segment;
+  const segmentSizeStyle = useMemo(
+    () => [sizeStyles.segment, segmentStyle],
+    [sizeStyles.segment, segmentStyle],
+  );
   const labelSizeStyle = sizeStyles.label;
   const iconSize = controlIconSize[size];
 
@@ -131,6 +138,7 @@ export function SegmentedControl<T extends string>({
             variant={variant}
             iconSize={iconSize}
             hideLabels={hideLabels}
+            textWrap={textWrap}
             fill={fill}
             hitSlop={hitSlop}
             segmentSizeStyle={segmentSizeStyle}
@@ -151,6 +159,7 @@ function SegmentItem<T extends string>({
   variant,
   iconSize,
   hideLabels,
+  textWrap,
   fill,
   hitSlop,
   segmentSizeStyle,
@@ -164,6 +173,7 @@ function SegmentItem<T extends string>({
   variant: SegmentedControlVariant;
   iconSize: number;
   hideLabels: boolean;
+  textWrap: boolean;
   fill: boolean;
   hitSlop?: { top: number; bottom: number };
   segmentSizeStyle: StyleProp<ViewStyle>;
@@ -173,8 +183,13 @@ function SegmentItem<T extends string>({
   onOptionLayout?: (value: T, event: LayoutChangeEvent) => void;
 }) {
   const labelStyle = useMemo(
-    () => [styles.label, labelSizeStyle, isSelected && styles.labelSelected],
-    [labelSizeStyle, isSelected],
+    () => [
+      styles.label,
+      labelSizeStyle,
+      isSelected && styles.labelSelected,
+      textWrap && styles.labelWrap,
+    ],
+    [labelSizeStyle, isSelected, textWrap],
   );
   const handlePress = useCallback(() => {
     if (!option.disabled && option.value !== currentValue) {
@@ -192,13 +207,14 @@ function SegmentItem<T extends string>({
     ({ hovered, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [
       styles.segment,
       segmentSizeStyle,
+      textWrap && styles.segmentWrap,
       fill && styles.segmentFill,
       isSelected && selectedStyle,
       Boolean(hovered) && !isSelected && styles.segmentHover,
       pressed && !isSelected && styles.segmentPressed,
       option.disabled && styles.segmentDisabled,
     ],
-    [fill, isSelected, option.disabled, segmentSizeStyle, selectedStyle],
+    [fill, isSelected, option.disabled, segmentSizeStyle, textWrap, selectedStyle],
   );
   const accessibilityState = useMemo(
     () => ({ selected: isSelected, disabled: option.disabled }),
@@ -224,7 +240,7 @@ function SegmentItem<T extends string>({
         />
       ) : null}
       {hideLabels ? null : (
-        <Text style={labelStyle} numberOfLines={1}>
+        <Text style={labelStyle} numberOfLines={textWrap ? undefined : 1}>
           {option.label}
         </Text>
       )}
@@ -329,6 +345,14 @@ const styles = StyleSheet.create((theme) => {
     },
     labelSelected: {
       color: theme.colors.foreground,
+    },
+    labelWrap: {
+      flexShrink: 1,
+      textAlign: "center",
+    },
+    segmentWrap: {
+      height: "auto",
+      paddingVertical: theme.spacing[2],
     },
     tooltipText: {
       fontSize: theme.fontSize.base,

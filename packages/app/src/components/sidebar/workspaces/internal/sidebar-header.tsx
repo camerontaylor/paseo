@@ -17,6 +17,7 @@ import {
   SidebarDisplayPreferencesMenu,
 } from "@/components/sidebar/display-preferences/menu";
 import { ProjectLeadingVisual } from "@/components/sidebar/project-leading-visual";
+import { ProjectPullRequestsShortcut } from "@/screens/project-pull-requests/shortcut";
 import {
   SidebarGroupChevron,
   SidebarGroupNewWorkspaceButton,
@@ -513,11 +514,23 @@ function GroupHeaderBody({
     navigateToCreateTarget(create, stores.selectionStore.getRawServerId(), onBeforeCreateNavigate);
   }, [create, onBeforeCreateNavigate, stores]);
 
+  // The fork's project pull-request browser opens on the host the '+' would create on, and only
+  // where that host can hold worktrees.
+  const pullRequestsTarget = useMemo(() => {
+    if (create?.kind !== "inProject") return null;
+    const host = resolveProjectCreateHost(create, stores.selectionStore.getRawServerId());
+    const supportsWorktrees = header.menu?.hosts.some(
+      (placement) =>
+        placement.serverId === host.serverId && placement.worktreeSupport !== "unsupported",
+    );
+    return supportsWorktrees ? host : null;
+  }, [create, header.menu, stores]);
+
   const showInlineChevron =
     header.chevron === "afterTitle" || (header.chevron === "adaptive" && isTouchSizing);
   const showTrailingChevron =
     header.chevron === "trailing" || (header.chevron === "adaptive" && !isTouchSizing);
-  const hasTrailingActions = create !== null || showTrailingChevron;
+  const hasTrailingActions = create !== null || showTrailingChevron || pullRequestsTarget !== null;
 
   let createAccessibilityLabel = "";
   if (create) {
@@ -552,6 +565,13 @@ function GroupHeaderBody({
       </View>
       {hasTrailingActions ? (
         <View style={sidebarGroupStyles.trailingActions}>
+          {pullRequestsTarget ? (
+            <ProjectPullRequestsShortcut
+              target={pullRequestsTarget}
+              displayName={header.title}
+              visible={isHovered || revealsWithoutHover}
+            />
+          ) : null}
           {create ? (
             <SidebarGroupNewWorkspaceButton
               accessibilityLabel={createAccessibilityLabel}
@@ -585,6 +605,7 @@ function GroupHeaderMark({
           displayName={title}
           iconDataUri={mark.uri}
           statusBucket={mark.status}
+          statusEnteredAt={mark.statusEnteredAt}
           projectViewKey={mark.viewKey}
           backdrop={backdrop}
           isArchiving={isArchiving}

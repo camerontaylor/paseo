@@ -175,7 +175,10 @@ export function buildApplicationMenuTemplate(
       ],
     },
     {
+      // The role registers this submenu as NSApp.windowsMenu; macOS only adds
+      // Move & Resize, Fill & Arrange and tiling to the registered Windows menu.
       label: "Window",
+      role: "window",
       submenu: [
         { role: "minimize" },
         { role: "zoom" },

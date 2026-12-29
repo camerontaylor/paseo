@@ -141,6 +141,8 @@ export function extractTimestamps(record: StoredAgentRecord): {
   workspaceId?: string;
   owner?: StoredAgentRecord["owner"];
   background?: boolean;
+  artifacts?: StoredAgentRecord["artifacts"];
+  companionEntries?: StoredAgentRecord["companionEntries"];
   internal?: boolean;
 } {
   return {
@@ -152,6 +154,8 @@ export function extractTimestamps(record: StoredAgentRecord): {
     workspaceId: record.workspaceId,
     owner: record.owner,
     background: record.background,
+    artifacts: record.artifacts,
+    companionEntries: record.companionEntries,
     internal: record.internal,
   };
 }
