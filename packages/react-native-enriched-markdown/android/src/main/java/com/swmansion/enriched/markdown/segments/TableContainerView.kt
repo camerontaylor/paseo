@@ -15,13 +15,11 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.style.AlignmentSpan
 import android.text.style.MetricAffectingSpan
-import android.os.Build
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import androidx.core.view.ViewCompat
-import com.swmansion.enriched.markdown.R
 import com.swmansion.enriched.markdown.accessibility.AccessibilityLabels
 import com.swmansion.enriched.markdown.accessibility.AccessibleMarkdownTextView
 import com.swmansion.enriched.markdown.parser.MarkdownASTNode
@@ -60,10 +58,6 @@ class TableContainerView(
   override val segmentMarginBottom: Int get() = tableStyle.marginBottom.toInt()
   private val density = resources.displayMetrics.density
   private val isRtl = resources.isLayoutRTL()
-
-  var selectable = true
-  var selectionColor: Int? = null
-  var selectionHandleColor: Int? = null
 
   var allowFontScaling = true
   var maxFontSizeMultiplier = 0f
