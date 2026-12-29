@@ -592,7 +592,9 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const inlinePathOpener = useMemo(
       () =>
         createInlinePathOpener({
-          workspaceRoot: destinationRoot ?? "",
+          // The workspace directory is the destination; an agent with no workspace record
+          // (or one not yet loaded) still opens paths against its own cwd, as upstream does.
+          workspaceRoot: destinationRoot ?? workspaceRoot,
           sourceCwd: workspaceRoot,
           resolveRelativeFiles: true,
           onError: setInlinePathError,

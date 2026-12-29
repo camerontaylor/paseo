@@ -113,9 +113,11 @@ async function openScriptsMenu(script: WorkspaceScriptPayload): Promise<void> {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRegistriesRoot(container);
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = queryClient;
   act(() =>
     root?.render(
-      <QueryClientProvider client={queryClient!}>
+      <QueryClientProvider client={client}>
         <View style={AT_HEADER_RIGHT}>
           <WorkspaceScriptsButton
             serverId="test-server"
