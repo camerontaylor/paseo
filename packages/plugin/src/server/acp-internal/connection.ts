@@ -450,10 +450,13 @@ async function dispatch(
       return;
     }
     case "session.close": {
-      const session = requireSession(state, input.sessionId);
-      // The session stays routable until its process is confirmed gone, so a failed close can retry.
-      await session.runtime.closeSession();
-      state.retireSession(input.sessionId);
+      const session = state.sessions.get(input.sessionId);
+      if (session) {
+        // The session stays routable until its process is confirmed gone, so a failed close can retry.
+        await session.runtime.closeSession();
+        state.retireSession(input.sessionId);
+      }
+      // Close is idempotent: a repeat for an already-retired session still completes locally.
       state.emit({ type: "request.completed", requestId: input.requestId });
       return;
     }
