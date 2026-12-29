@@ -153,7 +153,12 @@ module.exports = ({ config } = {}) => {
   return {
     name: variant.name,
     slug: "voice-mobile",
-    version: pkg.version,
+    // FORK (2ba7b8a31, "Unify fork versions across platform artifacts"): every artifact
+    // reports the stamped package version, so a `-mine.N` build is identifiable in the app.
+    // Upstream uses appConfigVersion.version, which reduces `0.22.4-mine.1` to `0.22.4`.
+    // Mobile Nightly still takes upstream's value, because iOS pins it to NIGHTLY_IOS_APP_VERSION
+    // and the fork does not build mobile Nightly at all.
+    version: isMobileNightly ? appConfigVersion.version : pkg.version,
     orientation: "default",
     icon: "./assets/images/icon.png",
     scheme: "paseo",
@@ -166,7 +171,8 @@ module.exports = ({ config } = {}) => {
         NSMicrophoneUsageDescription: "This app needs access to the microphone for voice commands.",
         ITSAppUsesNonExemptEncryption: false,
         // iOS requires a numeric marketing version; About uses the stamped app manifest.
-        ...(pkg.version !== appConfigVersion.native.appVersion
+        // `native` is null for a Web/Desktop Nightly version, which has no native numbers.
+        ...(appConfigVersion.native && pkg.version !== appConfigVersion.native.appVersion
           ? { CFBundleShortVersionString: appConfigVersion.native.appVersion }
           : {}),
       },

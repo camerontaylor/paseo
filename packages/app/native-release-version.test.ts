@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 const easConfig = require("./eas.json");
+const pkg = require("./package.json");
 const loadAppConfig = require("./app.config");
 const {
   FDROID_ABI_VERSION_CODE_SUFFIXES,
@@ -156,21 +157,25 @@ describe("native release version", () => {
     expect(() => getNightlyNativeBuildNumber("0.21.4")).toThrow(/unsupported version/i);
   });
 
+  // FORK (2ba7b8a31, "Unify fork versions across platform artifacts"): outside mobile Nightly
+  // the app reports the stamped package version, so `version` is pkg.version rather than
+  // upstream's appConfigVersion.version, which would reduce a `-mine.N` stamp to its release.
+  // The native build numbers still come from the declared version, so those stay upstream's.
   it("builds app.config.js with native numbers for Stable and Beta and omits them for Web/Desktop Nightly", () => {
     const stable = loadAppConfig({ config: { version: "0.21.4" } });
-    expect(stable.version).toBe("0.21.4");
+    expect(stable.version).toBe(pkg.version);
     expect(stable.ios.buildNumber).toBe("21004999");
     expect(stable.android.versionCode).toBe(21004);
     expect(stable.extra.nightlyVersion).toBeUndefined();
     expect(stable.extra.nightlyCommit).toBeUndefined();
 
     const beta = loadAppConfig({ config: { version: "0.21.4-beta.2" } });
-    expect(beta.version).toBe("0.21.4");
+    expect(beta.version).toBe(pkg.version);
     expect(beta.ios.buildNumber).toBe("21004002");
     expect(beta.android.versionCode).toBe(21004);
 
     const nightly = loadAppConfig({ config: { version: "0.21.4-nightly.20261214.1" } });
-    expect(nightly.version).toBe("0.21.4-nightly.20261214.1");
+    expect(nightly.version).toBe(pkg.version);
     expect(nightly.ios.buildNumber).toBeUndefined();
     expect(nightly.android.versionCode).toBeUndefined();
   });
@@ -245,10 +250,12 @@ describe("native release version", () => {
     expect(() => loadAppConfig({ config: { version: "0.21.3" } })).toThrow(/unsupported version/i);
   });
 
+  // FORK: same carry as above — F-Droid is not a mobile Nightly build, so `version` is the
+  // stamped package version. Its package id and version codes are unchanged from upstream.
   it("keeps F-Droid build config untouched", () => {
     withEnv({ PASEO_FDROID_BUILD: "1" });
     const fdroid = loadAppConfig({ config: { version: "0.21.4" } });
-    expect(fdroid.version).toBe("0.21.4");
+    expect(fdroid.version).toBe(pkg.version);
     expect(fdroid.android.package).toBe("sh.paseo");
     expect(fdroid.android.versionCode).toBe(21004);
     expect(fdroid.extra.fdroidBuild).toBe(true);
